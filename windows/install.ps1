@@ -1,7 +1,7 @@
 # Agent Lights, Windows side: the pill. From the repo folder (the Linux installer prints this line for you):
 #   powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Server <host> -Token <token> -SshHost <you@host>
 # Re-run without arguments after an update: the saved settings are kept.
-# Touches only: %LOCALAPPDATA%\AgentLights (the pill), %APPDATA%\AgentLights (settings, position) and a
+# Touches only: %LOCALAPPDATA%\AgentLights (the pill), %APPDATA%\AgentLights (settings, position, log) and a
 # Startup-folder shortcut. No SSH keys, SSH config or Windows Terminal settings are changed.
 param(
     [string]$Server = "",       # agent machine address(es): host, host:port or a full URL; comma-separated
@@ -60,10 +60,38 @@ Write-Host "[3/4] starts automatically when you log in"
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
   Where-Object { $_.CommandLine -like "*AgentLights.ps1*" -and $_.ProcessId -ne $PID } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$dest\AgentLights.ps1`""
-Write-Host "[4/4] pill running (top-right): one dot per agent session in a terminal tab. Hover it to see which is which."
+$log = Join-Path $cfgDir "pill.log"
+$mark = 0; if (Test-Path $log) { $mark = (Get-Item $log).Length }
+$p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$dest\AgentLights.ps1`""
+# wait for the pill's first word (it compiles itself first, a few seconds): connected, can't reach, or could not start
+$said = ""
+for ($i = 0; $i -lt 40 -and $said -notmatch "connected to|can't reach|could not start|stopped \("; $i++) {
+    Start-Sleep -Milliseconds 500
+    if ($p.HasExited) { Start-Sleep -Milliseconds 500 }
+    try {
+        $fs = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+        if ($fs.Length -lt $mark) { $mark = 0 }
+        [void]$fs.Seek($mark, 'Begin'); $sr = New-Object IO.StreamReader($fs); $said = $sr.ReadToEnd(); $sr.Close()
+    } catch { }
+    if ($p.HasExited) { break }
+}
+$last = (($said -split "`r?`n") | Where-Object { $_ -match "connected to|can't reach|could not start|stopped \(|crash" } | Select-Object -Last 1)
+if ($said -match "connected to") {
+    Write-Host "[4/4] pill running and connected ($($last.Substring([Math]::Min(21, $last.Length))))" -ForegroundColor Green
+} elseif ($said -match "can't reach") {
+    Write-Host "[4/4] pill running, but it $($last.Substring([Math]::Min(21, $last.Length)))" -ForegroundColor Yellow
+    Write-Host "      Check -Server (and Tailscale), or the token. It keeps trying every 2 s. Log: $log" -ForegroundColor Yellow
+} elseif ($said -match "could not start|stopped \(|crash" -or $p.HasExited) {
+    Write-Host "[4/4] the pill failed to start. What it said:" -ForegroundColor Red
+    Write-Host $said
+    Write-Host "      Full log: $log" -ForegroundColor Red
+} else {
+    Write-Host "[4/4] pill started, no word from it yet. Log: $log" -ForegroundColor Yellow
+}
+Write-Host "      One dot per agent session in a terminal tab (top-right, clear of the window Close button). Hover a dot for details."
 Write-Host ""
 Write-Host "Click the pill = your terminal on top; your game keeps the keyboard and its sound. Click into the terminal to type."
-Write-Host "Click the pill again = tuck it away (the keyboard goes back to your game). Drag = move. Hover = which dot is which."
-Write-Host "Right-click = each dot (C1, C2...) with Open (attach it in a new tab) or Close."
+Write-Host "Click the pill again = tuck it away (the keyboard goes back to your game). Drag = move."
+Write-Host "Right-click a dot = 1-click Open or Close for that session, plus Quick close, Close terminal window, Terminal transparency & scale, and Rave Neon / Classic pill styles."
+Write-Host "Ctrl+Wheel over the pill = live terminal transparency; Shift+Wheel = live terminal scale; Alt+Wheel = pill tint."
 Write-Host "Games: use borderless / windowed fullscreen. Nothing can draw over exclusive fullscreen."

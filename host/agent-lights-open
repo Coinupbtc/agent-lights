@@ -102,6 +102,11 @@ def resume_cmd(agent: str, sid: str, rec: dict):
         if sid.startswith("ask-"):
             fail("That Hermes entry was a prompt, not a session; nothing to resume.")
         return [exe(rec, "hermes"), "--resume", sid], (rec.get("proc_cwd") or rec.get("cwd")) or HOME   # hermes restores its own cwd
+    if agent == "antigravity":
+        cwd = (rec.get("proc_cwd") or rec.get("cwd")) or HOME
+        if sid.startswith("p") and sid[1:].isdigit():
+            return [exe(rec, "agy")], cwd
+        return [exe(rec, "agy"), "--resume", sid], cwd
     fail(f"don't know how to resume a {agent} session. Add its command to ~/.config/agent-lights/config.json:\n"
          f'  "resume": {{"{agent}": "{agent} --resume {{id}}"}}')
 

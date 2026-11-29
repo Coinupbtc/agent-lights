@@ -14,6 +14,8 @@ GET /status ->
    "light": "<worst overall>", "tip": "<hover text, same order>", "sessions": [...], "ts": ...}
 
 "closed": recently ended terminal sessions, one line each: tag TAB id TAB text (the pill's Reopen menu).
+"pills": who polled /status in the last 24 h (address, pill version, token ok / wrong / none sent, seconds ago). If your pill
+  isn't listed, it isn't running or can't reach this machine; its own log is %APPDATA%\\AgentLights\\pill.log.
 
 POST /close  (body id=<session id>) -> ends that agent session:
   a tmux pane that only runs the agent is killed (its tmux session goes with it); otherwise the agent
@@ -40,15 +42,22 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
-CLOSED_DIR = os.path.join(os.path.dirname(STATE_DIR.rstrip("/")), "closed")   # recently ended, for Reopen
+STATE_ROOT = os.path.dirname(STATE_DIR.rstrip("/"))
+CLOSED_DIR = os.path.join(STATE_ROOT, "closed")   # recently ended, for Reopen
+USAGE_POLL_S = int(os.environ.get("AGENT_LIGHTS_USAGE_POLL_S", "60"))
+USAGE_ERROR_BACKOFF_S = 180
+USAGE_MAX_STALE_S = 30 * 60
 CLOSED_KEEP, CLOSED_MAX_S = 10, 24 * 3600
 PORT = int(os.environ.get("AGENT_LIGHTS_PORT", "8777"))
 BIND = os.environ.get("AGENT_LIGHTS_BIND", "0.0.0.0")
@@ -57,6 +66,7 @@ CONFIG_FILE = os.environ.get("AGENT_LIGHTS_CONFIG") or os.path.expanduser("~/.co
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
 # agent key (the --agent name its hook uses) -> (name, tag when another agent here shares its first letter)
 KNOWN = {
+    "antigravity": ("Antigravity", "AG"),
     "claude": ("Claude", "CL"), "codex": ("Codex", "CX"), "cursor": ("Cursor", "CU"), "copilot": ("Copilot", "CO"),
     "crush": ("Crush", "CR"), "gemini": ("Gemini", "GE"), "grok": ("Grok", "GK"), "goose": ("Goose", "GO"),
     "hermes": ("Hermes", "HE"), "opencode": ("opencode", "OP"), "openclaw": ("OpenClaw", "OC"),
@@ -72,12 +82,27 @@ WORDS = {"working": "working", "done": "done", "needs_you": "NEEDS YOU", "error"
          "interrupted": "interrupted"}
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 TMUX_TARGET_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")   # the pill only attaches to names like this
+PLACEHOLDER_RE = re.compile(r"^[a-z0-9_.]+-p\d+\.json$")
 # loopback, Tailscale (CGNAT + its IPv6 ULA), private LANs, WSL/docker bridges
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fc00::/7",
                  "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
 CLK_TCK = os.sysconf("SC_CLK_TCK")
-_cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}}
+MY_UID = os.getuid()
+_cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0}
+_toggle_lock = threading.Lock()
+_toggle_cache = {"ts": 0.0, "entries": [], "rows": []}
+TOGGLE_POLL_S = 3.0
+TOGGLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_usage_lock = threading.Lock()
+_usage_state = {
+    "agy_data": None,       # last parsed antigravity usage dict
+    "agy_ts": 0.0,          # epoch when agy_data was fetched
+    "agy_try_ts": 0.0,      # epoch of last attempt (including errors)
+    "agy_err": False,
+    "agy_inflight": False,
+    "agy_disk_loaded": False,
+}
 
 
 # ---------- which agents, and their tags ----------
@@ -140,7 +165,8 @@ def _agents(cfg: dict, sessions: list, closed: list) -> list:
 def _archive(path: str, rec: dict, now: float) -> None:
     """Session over: remember it for Reopen (terminal sessions with a real id only), then drop it."""
     name = os.path.basename(path)
-    if rec.get("pid") and rec.get("term") is not False and not name.startswith("hermes-ask-"):
+    if rec.get("pid") and rec.get("term") is not False and not name.startswith("hermes-ask-") \
+            and not PLACEHOLDER_RE.match(name):
         try:
             os.makedirs(CLOSED_DIR, exist_ok=True)
             rec = dict(rec, closed_ts=now)
@@ -154,6 +180,7 @@ def _archive(path: str, rec: dict, now: float) -> None:
         os.remove(path)
     except OSError:
         pass
+    _cache["recs"].pop(name, None)
 
 
 def _closed(now: float, live_ids: set) -> list:
@@ -256,6 +283,25 @@ def _tmux_panes() -> dict:
     return panes
 
 
+def _argv(pid: int) -> list:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def _dedicated_wrapper(pid: int, comm: str) -> bool:
+    """True when a process between the tmux pane root and the agent is a non-interactive wrapper
+    (e.g. `sh -c ... systemd-run ... claude`), not an interactive shell waiting at a prompt."""
+    if comm in ("systemd-run", "env", "nice", "timeout", "nohup"):
+        return True
+    if comm in ("sh", "bash", "dash", "zsh", "fish"):
+        args = _argv(pid)[1:]
+        return "-c" in args
+    return False
+
+
 def _tab(rec: dict) -> dict:
     """What kind of terminal the agent sits in: tmux (attached or not), a plain ssh tab, or a desktop window."""
     try:
@@ -265,18 +311,20 @@ def _tab(rec: dict) -> dict:
     if pid <= 1:
         return {"kind": "unknown", "window": True}
     panes = _tmux_panes()
-    child, cur = None, pid
+    child, cur, dedicated = None, pid, True
     for _ in range(12):
         if cur <= 1:
             break
-        if cur in panes:
-            p = panes[cur]
-            return {"kind": "tmux", "window": p["attached"], "tmux": p["target"], "pane": p["pane"],
-                    "pane_is_agent": cur == pid}
         try:
             comm, ppid, _tty, _start = _stat(cur)
         except Exception:
             break
+        if cur != pid and not _dedicated_wrapper(cur, comm):
+            dedicated = False
+        if cur in panes:
+            p = panes[cur]
+            return {"kind": "tmux", "window": p["attached"], "tmux": p["target"], "pane": p["pane"],
+                    "pane_is_agent": cur == pid or dedicated}
         if comm.startswith("sshd"):
             since = ""
             try:
@@ -368,51 +416,184 @@ def _claude_aborted(lines: list) -> bool:
     return False
 
 
-# ---------- snapshot ----------
-def _load_sessions(now: float) -> list:
-    sessions = []
-    try:
-        names = os.listdir(STATE_DIR)
-    except FileNotFoundError:
-        names = []
-    for name in names:
-        if not name.endswith(".json"):
-            continue
-        p = os.path.join(STATE_DIR, name)
+# ---------- live Antigravity discovery ----------
+def _background(pid: int) -> bool:
+    for _ in range(8):
+        if pid <= 1:
+            return False
         try:
-            with open(p) as f:
-                rec = json.load(f)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read()
+        except OSError:
+            return False
+        if b"bg-pty-host" in cmd or b"bg-spare" in cmd or b"daemon\0run" in cmd:
+            return True
+        try:
+            pid = _stat(pid)[1]
+        except Exception:
+            return False
+    return False
+
+
+def _agy_presence_id(pid: int) -> str:
+    """Open presence/<conversationId>.lock fd on an agy process, or '' if still at welcome screen."""
+    try:
+        fd_dir = f"/proc/{pid}/fd"
+        for name in os.listdir(fd_dir):
+            try:
+                target = os.readlink(os.path.join(fd_dir, name))
+            except OSError:
+                continue
+            if target.endswith(".lock") and "/presence/" in target:
+                return os.path.basename(target)[:-5]
+    except OSError:
+        pass
+    return ""
+
+
+def _discover_agy(now: float, tracked_procs: set) -> bool:
+    """Antigravity CLI fires SessionStart on the first prompt, not on TUI launch. Record any live
+    interactive `agy` terminal tab that hasn't fired a hook yet so it shows up green right away (and
+    already-open tabs show up immediately). Returns True if any new session file was written."""
+    if now - _cache["agy_t"] < 2.0:
+        return False
+    _cache["agy_t"] = now
+    added = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != MY_UID:
+                continue
+            comm, _ppid, tty, start = _stat(pid)
         except Exception:
             continue
-        age = now - float(rec.get("ts", 0))
-        st = rec.get("state", "done")
-        alive = _alive(rec)
-        if alive is False:
-            _archive(p, rec, now)
+        if comm != "agy" or tty == 0 or (pid, start) in tracked_procs:
             continue
-        if age > DROP_S.get(st, 6 * 3600) or (alive is None and age > 6 * 3600):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+        if _zombie(pid):
             continue
-        if st == "ended" or rec.get("term") is False:
+        argv = _argv(pid)
+        if any(a in ("-p", "--print", "--prompt", "acp", "remote-control")
+               or a.startswith(("-p=", "--print=", "--prompt=")) for a in argv[1:]):
             continue
-        sid = name[:-5]
-        agent = rec.get("agent") or sid.split("-", 1)[0]
-        if st in ("working", "needs_you") and agent in ("claude", "codex"):
-            tx = _transcript(rec, sid.split("-", 1)[1] if "-" in sid else sid) if agent == "claude" \
-                else str(rec.get("transcript") or "")
-            if tx and _interrupted(agent, tx):
-                st = "interrupted"
-        if st == "working" and age > WORKING_STALE_S:
-            st = "stale"
-        tab = _tab(rec)
-        sessions.append({"id": sid, "agent": agent, "state": st, "where": str(rec.get("where", "")),
-                         "age_s": int(age), "first": float(rec.get("first_ts", rec.get("ts", 0))),
-                         "window": bool(tab["window"]), "tab": tab["kind"], "tab_words": _tab_words(tab),
-                         "tmux": tab.get("tmux", ""), "_proc": (agent, rec.get("pid"), rec.get("start")),
-                         "_ts": float(rec.get("ts", 0))})
+        if _background(pid):
+            continue
+        sid = _agy_presence_id(pid) or f"p{pid}"
+        sid = sid.replace("/", "_")[:80]
+        fname = f"antigravity-{sid}.json"
+        path = os.path.join(STATE_DIR, fname)
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = ""
+        first_ts = float(start) / CLK_TCK + BOOT if BOOT else now
+        rec = {
+            "agent": "antigravity",
+            "state": "done",
+            "event": "discovered",
+            "where": os.path.basename(cwd.rstrip("/")) or "~",
+            "cwd": cwd,
+            "proc_cwd": cwd,
+            "ts": first_ts,
+            "first_ts": first_ts,
+            "pid": pid,
+            "start": start,
+            "term": True,
+        }
+        if argv and argv[0].startswith("/"):
+            rec["argv0"] = argv[0]
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            tmp = os.path.join(STATE_DIR, f".{fname}.{os.getpid()}.tmp")
+            with open(tmp, "w") as f:
+                json.dump(rec, f)
+            os.replace(tmp, path)
+            _cache["recs"].pop(fname, None)
+            added = True
+        except OSError:
+            pass
+    return added
+
+
+# ---------- snapshot ----------
+def _read_rec(path: str, name: str):
+    """Read a session JSON file, caching parsed contents by (size, mtime_ns)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        _cache["recs"].pop(name, None)
+        return None
+    key = (st.st_size, st.st_mtime_ns)
+    hit = _cache["recs"].get(name)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except Exception:
+        return None
+    _cache["recs"][name] = (key, rec)
+    return rec
+
+
+def _load_sessions(now: float) -> list:
+    for attempt in range(2):
+        sessions = []
+        tracked_procs = set()
+        try:
+            names = [n for n in os.listdir(STATE_DIR) if n.endswith(".json")]
+        except FileNotFoundError:
+            names = []
+        name_set = set(names)
+        for stale_k in [k for k in _cache["recs"] if k not in name_set]:
+            _cache["recs"].pop(stale_k, None)
+        for name in names:
+            p = os.path.join(STATE_DIR, name)
+            rec = _read_rec(p, name)
+            if not isinstance(rec, dict):
+                continue
+            age = now - float(rec.get("ts", 0))
+            st = rec.get("state", "done")
+            alive = _alive(rec)
+            if alive is False:
+                _archive(p, rec, now)
+                continue
+            # drop tombstones, very old records, and non-terminal (gateway/cron) files quickly
+            max_age = 60 if rec.get("term") is False else DROP_S.get(st, 6 * 3600)
+            if age > max_age or (alive is None and age > 6 * 3600):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                _cache["recs"].pop(name, None)
+                continue
+            if st == "ended" or rec.get("term") is False:
+                continue
+            if rec.get("pid") and rec.get("start"):
+                tracked_procs.add((int(rec["pid"]), str(rec["start"])))
+            sid = name[:-5]
+            agent = rec.get("agent") or sid.split("-", 1)[0]
+            if st in ("working", "needs_you") and agent in ("claude", "codex"):
+                tx = _transcript(rec, sid.split("-", 1)[1] if "-" in sid else sid) if agent == "claude" \
+                    else str(rec.get("transcript") or "")
+                if tx and _interrupted(agent, tx):
+                    st = "interrupted"
+            if st == "working" and age > WORKING_STALE_S:
+                st = "stale"
+            tab = _tab(rec)
+            sessions.append({"id": sid, "agent": agent, "state": st, "where": str(rec.get("where", "")),
+                             "age_s": int(age), "first": float(rec.get("first_ts", rec.get("ts", 0))),
+                             "window": bool(tab["window"]), "tab": tab["kind"], "tab_words": _tab_words(tab),
+                             "tmux": tab.get("tmux", ""), "_proc": (agent, rec.get("pid"), rec.get("start")),
+                             "_ts": float(rec.get("ts", 0))})
+        if attempt == 0 and _discover_agy(now, tracked_procs):
+            continue
+        break
     # one window shows one conversation: when two sessions sit in the same process (Codex /new, or a
     # resume inside a running agent), only the most recently active one gets the dot
     newest = {}
@@ -431,6 +612,410 @@ def _clean(s: str) -> str:
     return re.sub(r"[\t\r\n]+", " ", str(s))
 
 
+# ---------- live service usage (5h / weekly battery %) ----------
+def _parse_iso_epoch(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        v = float(val)
+        if v <= 86400:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.startswith("1970-01-01"):
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if ts > 86400 else None
+    except ValueError:
+        return None
+
+
+def _fmt_reset_in(reset_ts: float | None, now: float) -> str:
+    if not reset_ts:
+        return ""
+    rem = int(reset_ts - now)
+    if rem <= 0:
+        return "soon"
+    days, rem = divmod(rem, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{max(1, mins)}m"
+
+
+def _find_agy_bin() -> str:
+    found = shutil.which("agy")
+    if found:
+        return found
+    for cand in (os.path.expanduser("~/.local/bin/agy"), os.path.expanduser("~/.gemini/antigravity-cli/bin/agy")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _save_usage_file(name: str, data: dict) -> None:
+    try:
+        os.makedirs(STATE_ROOT, exist_ok=True)
+        path = os.path.join(STATE_ROOT, name)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _load_usage_file(name: str) -> dict | None:
+    try:
+        with open(os.path.join(STATE_ROOT, name)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _fetch_agy_usage_sync() -> dict | None:
+    """Query Antigravity CLI's read-only /usage and /credits commands (0 tokens, no conversation)."""
+    agy = _find_agy_bin()
+    if not agy:
+        return None
+    try:
+        r = subprocess.run(
+            [agy, "-p", "/usage", "--output-format", "json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        payload = json.loads(r.stdout)
+    except Exception:
+        return None
+    groups_raw = (((payload.get("command") or {}).get("data") or {}).get("groups")) or []
+    if not isinstance(groups_raw, list) or not groups_raw:
+        return None
+
+    groups = []
+    five_candidates = []
+    week_candidates = []
+    for g in groups_raw:
+        if not isinstance(g, dict):
+            continue
+        gname = str(g.get("name") or "").strip() or "Models"
+        short_g = "Gemini" if "gemini" in gname.lower() else ("Claude/GPT" if ("claude" in gname.lower() or "gpt" in gname.lower()) else gname)
+        g_five, g_five_rst, g_week, g_week_rst = None, None, None, None
+        for b in (g.get("buckets") or []):
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if frac is None or isinstance(frac, bool):
+                continue
+            try:
+                pct = max(0, min(100, int(round(float(frac) * 100.0))))
+            except (TypeError, ValueError):
+                continue
+            win = str(b.get("window") or "").lower()
+            rst = _parse_iso_epoch(b.get("reset_time"))
+            if win == "5h":
+                g_five, g_five_rst = pct, rst
+                five_candidates.append((pct, rst, short_g))
+            elif win == "weekly":
+                g_week, g_week_rst = pct, rst
+                week_candidates.append((pct, rst, short_g))
+        if g_five is not None or g_week is not None:
+            groups.append({
+                "name": short_g,
+                "five_h": g_five,
+                "five_h_reset_ts": g_five_rst,
+                "weekly": g_week,
+                "weekly_reset_ts": g_week_rst,
+            })
+
+    if not five_candidates and not week_candidates:
+        return None
+
+    # Show the lowest (most constrained) remaining % across model groups so no limit sneaks up on you
+    five_pick = min(five_candidates, key=lambda x: (x[0], 0 if x[1] else 1)) if five_candidates else None
+    week_pick = min(week_candidates, key=lambda x: (x[0], 0 if x[1] else 1)) if week_candidates else None
+
+    credits_val = None
+    try:
+        rc = subprocess.run(
+            [agy, "-p", "/credits", "--output-format", "json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        if rc.returncode == 0 and rc.stdout.strip():
+            cp = json.loads(rc.stdout)
+            rem = (((cp.get("command") or {}).get("data") or {}).get("remaining_credits"))
+            if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                credits_val = int(rem) if float(rem).is_integer() else round(float(rem), 2)
+    except Exception:
+        pass
+
+    return {
+        "agent": "antigravity",
+        "ts": time.time(),
+        "five_h": five_pick[0] if five_pick else None,
+        "five_h_reset_ts": five_pick[1] if five_pick else None,
+        "weekly": week_pick[0] if week_pick else None,
+        "weekly_reset_ts": week_pick[1] if week_pick else None,
+        "credits": credits_val,
+        "groups": groups,
+    }
+
+
+def _refresh_agy_bg() -> None:
+    try:
+        res = _fetch_agy_usage_sync()
+        now = time.time()
+        with _usage_lock:
+            _usage_state["agy_try_ts"] = now
+            if res is not None:
+                _usage_state["agy_data"] = res
+                _usage_state["agy_ts"] = res["ts"]
+                _usage_state["agy_err"] = False
+            else:
+                _usage_state["agy_err"] = True
+        if res is not None:
+            _save_usage_file("usage-antigravity.json", res)
+    finally:
+        with _usage_lock:
+            _usage_state["agy_inflight"] = False
+
+
+def _get_agy_usage(now: float) -> dict | None:
+    need_refresh = False
+    with _usage_lock:
+        if not _usage_state["agy_disk_loaded"]:
+            _usage_state["agy_disk_loaded"] = True
+            saved = _load_usage_file("usage-antigravity.json")
+            if saved and now - float(saved.get("ts") or 0) < USAGE_MAX_STALE_S:
+                _usage_state["agy_data"] = saved
+                _usage_state["agy_ts"] = float(saved.get("ts") or 0)
+        interval = USAGE_ERROR_BACKOFF_S if _usage_state["agy_err"] else USAGE_POLL_S
+        age_try = now - _usage_state["agy_try_ts"]
+        age_data = now - _usage_state["agy_ts"]
+        if not _usage_state["agy_inflight"] and age_try >= interval and (age_data >= USAGE_POLL_S or _usage_state["agy_data"] is None):
+            _usage_state["agy_inflight"] = True
+            need_refresh = True
+        data = _usage_state["agy_data"]
+        ts = _usage_state["agy_ts"]
+    if need_refresh:
+        threading.Thread(target=_refresh_agy_bg, daemon=True).start()
+    if not data or now - ts > USAGE_MAX_STALE_S:
+        return None
+    return data
+
+
+def _get_claude_usage(now: float) -> dict | None:
+    rec = _load_usage_file("usage-claude.json")
+    if not rec:
+        return None
+    ts = float(rec.get("ts") or 0)
+    if now - ts > 6 * 3600:
+        return None
+    five = rec.get("five_h")
+    five_rst = rec.get("five_h_reset_ts")
+    week = rec.get("weekly")
+    week_rst = rec.get("weekly_reset_ts")
+    # If a window's reset timestamp has passed while idle, show 100% until Claude reports fresh usage
+    if five_rst and now >= float(five_rst):
+        five, five_rst = 100, None
+    if week_rst and now >= float(week_rst):
+        week, week_rst = 100, None
+    if five is None and week is None:
+        return None
+    return {
+        "agent": "claude",
+        "ts": ts,
+        "five_h": int(five) if five is not None else None,
+        "five_h_reset_ts": float(five_rst) if five_rst else None,
+        "weekly": int(week) if week is not None else None,
+        "weekly_reset_ts": float(week_rst) if week_rst else None,
+        "spend_limit": rec.get("spend_limit"),
+    }
+
+
+def _build_usage(active_agents: set, shown: list, tags: dict, now: float) -> tuple[list, list]:
+    """Build usage entries + tab-separated pill rows ONLY for services with live sessions right now."""
+    entries = []
+    rows = []
+    for agent in shown:
+        if agent not in active_agents:
+            continue
+        raw = None
+        if agent == "antigravity":
+            raw = _get_agy_usage(now)
+        elif agent == "claude":
+            raw = _get_claude_usage(now)
+        if not raw:
+            continue
+        five = raw.get("five_h")
+        week = raw.get("weekly")
+        if five is None and week is None:
+            continue
+        five_rst = _fmt_reset_in(raw.get("five_h_reset_ts"), now)
+        week_rst = _fmt_reset_in(raw.get("weekly_reset_ts"), now)
+        cred = raw.get("credits")
+        cred_s = "" if cred is None else str(cred)
+
+        detail_parts = []
+        for g in (raw.get("groups") or []):
+            gp = []
+            if g.get("five_h") is not None:
+                gr = _fmt_reset_in(g.get("five_h_reset_ts"), now)
+                gp.append(f"5h {g['five_h']}%" + (f" ({gr})" if gr else ""))
+            if g.get("weekly") is not None:
+                gr = _fmt_reset_in(g.get("weekly_reset_ts"), now)
+                gp.append(f"wk {g['weekly']}%" + (f" ({gr})" if gr else ""))
+            if gp:
+                detail_parts.append(f"{g['name']}: " + ", ".join(gp))
+        if not detail_parts:
+            p = []
+            if five is not None:
+                p.append(f"5h {five}%" + (f" ({five_rst})" if five_rst else ""))
+            if week is not None:
+                p.append(f"wk {week}%" + (f" ({week_rst})" if week_rst else ""))
+            if p:
+                detail_parts.append(", ".join(p))
+        spend = raw.get("spend_limit")
+        if isinstance(spend, dict) and spend.get("used_usd") is not None and spend.get("limit_usd") is not None:
+            detail_parts.append(f"Spend: ${float(spend['used_usd']):.2f}/${float(spend['limit_usd']):.2f}")
+        if cred is not None:
+            detail_parts.append(f"AI credits: {cred_s}")
+
+        detail = " | ".join(detail_parts)
+        tag = tags.get(agent, _name(agent)[:1].upper())
+        name = _name(agent)
+        entry = {
+            "agent": agent,
+            "tag": tag,
+            "name": name,
+            "five_h": five,
+            "five_h_reset": five_rst,
+            "weekly": week,
+            "weekly_reset": week_rst,
+            "credits": cred,
+            "detail": detail,
+            "age_s": max(0, int(now - float(raw.get("ts") or now))),
+        }
+        entries.append(entry)
+        rows.append("\t".join(_clean(x) for x in [
+            tag,
+            agent,
+            name,
+            "" if five is None else str(five),
+            five_rst,
+            "" if week is None else str(week),
+            week_rst,
+            cred_s,
+            detail,
+        ]))
+    return entries, rows
+
+
+# ---------- configurable on/off toggles (declared in ~/.config/agent-lights/config.json) ----------
+def _toggle_specs(cfg: dict) -> list:
+    specs = []
+    for item in (cfg.get("toggles") or []):
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("id") or "").strip()
+        cmd = str(item.get("cmd") or "").strip()
+        if not TOGGLE_ID_RE.match(tid) or not cmd:
+            continue
+        label = _clean(str(item.get("label") or tid.upper()))[:16]
+        name = _clean(str(item.get("name") or label))[:60]
+        specs.append({"id": tid, "label": label, "name": name, "cmd": os.path.expanduser(cmd)})
+    return specs
+
+
+def _run_toggle_cmd(cmd: str, action: str, timeout: float = 10.0) -> dict | None:
+    try:
+        r = subprocess.run(
+            [cmd, action],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        data = json.loads(r.stdout.strip().splitlines()[-1])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, list]:
+    specs = _toggle_specs(cfg)
+    if not specs:
+        return [], []
+    with _toggle_lock:
+        if not force and (now - _toggle_cache["ts"]) < TOGGLE_POLL_S and len(_toggle_cache["entries"]) == len(specs):
+            return list(_toggle_cache["entries"]), list(_toggle_cache["rows"])
+    entries, rows = [], []
+    for sp in specs:
+        st = _run_toggle_cmd(sp["cmd"], "status", timeout=3.0) or {}
+        is_on = bool(st.get("on", False))
+        ready = bool(st.get("ready", is_on))
+        detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
+        entries.append({
+            "id": sp["id"],
+            "label": sp["label"],
+            "name": sp["name"],
+            "on": is_on,
+            "ready": ready,
+            "detail": detail,
+        })
+        rows.append("\t".join(_clean(x) for x in [
+            sp["id"],
+            sp["label"],
+            sp["name"],
+            "1" if is_on else "0",
+            "1" if ready else "0",
+            detail,
+        ]))
+    with _toggle_lock:
+        _toggle_cache["ts"] = now
+        _toggle_cache["entries"] = entries
+        _toggle_cache["rows"] = rows
+    return entries, rows
+
+
+def run_toggle(tid: str, action: str = "toggle") -> tuple:
+    """-> (http code, result dict). Runs a toggle declared in ~/.config/agent-lights/config.json."""
+    if not TOGGLE_ID_RE.match(tid or ""):
+        return 400, {"ok": False, "error": "bad toggle id"}
+    if action not in ("toggle", "on", "off", "status"):
+        return 400, {"ok": False, "error": "bad toggle action"}
+    cfg = _config()
+    match = next((s for s in _toggle_specs(cfg) if s["id"] == tid), None)
+    if not match:
+        return 404, {"ok": False, "error": f"unknown toggle {tid}"}
+    res = _run_toggle_cmd(match["cmd"], action, timeout=12.0)
+    if res is None:
+        return 500, {"ok": False, "error": f"toggle command failed for {tid}"}
+    with _toggle_lock:
+        _toggle_cache["ts"] = 0.0
+    print(f"toggle {tid} ({action}) -> on={res.get('on')} ready={res.get('ready')}", file=sys.stderr, flush=True)
+    return 200, {
+        "ok": True,
+        "id": tid,
+        "label": match["label"],
+        "name": match["name"],
+        "on": bool(res.get("on", False)),
+        "ready": bool(res.get("ready", bool(res.get("on", False)))),
+        "detail": str(res.get("detail") or ""),
+    }
+
+
 def snapshot() -> dict:
     now = time.time()
     sessions = _load_sessions(now)
@@ -439,15 +1024,18 @@ def snapshot() -> dict:
     agents = _agents(cfg, sessions, closed_recs)
     tags = _tags(agents, cfg)
     shown = [a for a in agents if a in (cfg.get("agents") or ["claude"]) or any(s["agent"] == a for s in sessions)]
+    active_agents = {s["agent"] for s in sessions}
+    hide_idle = bool(cfg.get("hide_idle"))
     dots, rows, lines, lights = [], [], [], {}
     for agent in shown:
         letter, name = tags[agent], _name(agent)
         mine = [s for s in sessions if s["agent"] == agent]
         if not mine:
-            dots.append(f"{letter}:off")
             lights[agent] = "off"
-            lines.append(f"{letter}  {name}: no tab")
-            rows.append("\t".join([letter, "off", "1", "", letter, f"{name}: no tab", ""]))
+            if not hide_idle:
+                dots.append(f"{letter}:off")
+                lines.append(f"{letter}  {name}: no tab")
+                rows.append("\t".join([letter, "off", "1", "", letter, f"{name}: no tab", ""]))
             continue
         for i, s in enumerate(mine, 1):
             color = COLOR.get(s["state"], "green")
@@ -463,6 +1051,27 @@ def snapshot() -> dict:
                                   [letter, color, "1" if s["window"] else "0", s["id"], s["label"],
                                    f"{name} {text}", target]))
         lights[agent] = max((COLOR.get(s["state"], "green") for s in mine), key=RANK.get)
+    if not dots:
+        dots.append("AI:off")
+        rows.append("\t".join(["AI", "off", "1", "", "AI", "No active agent sessions", ""]))
+        lines.append("No active agent sessions")
+    usage_entries, usage_rows = _build_usage(active_agents, shown, tags, now)
+    toggle_entries, toggle_rows = _build_toggles(cfg, now)
+    if usage_entries:
+        lines.append("")
+        for u in usage_entries:
+            up = []
+            if u["five_h"] is not None:
+                up.append(f"5h {u['five_h']}%" + (f" ({u['five_h_reset']})" if u["five_h_reset"] else ""))
+            if u["weekly"] is not None:
+                up.append(f"wk {u['weekly']}%" + (f" ({u['weekly_reset']})" if u["weekly_reset"] else ""))
+            if u["credits"] is not None:
+                up.append(f"credits {u['credits']}")
+            lines.append(f"{u['name']} usage: " + " | ".join(up))
+    if toggle_entries:
+        lines.append("")
+        for tg in toggle_entries:
+            lines.append(f"{tg['name']}: {'ON' if tg['on'] else 'OFF'}" + (f" ({tg['detail']})" if tg["detail"] else ""))
     worst = max(lights.values(), key=RANK.get) if lights else "off"
     tip = "\n".join(lines).replace('"', "'")
     for s in sessions:
@@ -472,8 +1081,10 @@ def snapshot() -> dict:
         agent = rec.get("agent") or sid.split("-", 1)[0]
         closed.append("\t".join(_clean(x) for x in [tags.get(agent, "?"), sid,
                       f"{_name(agent)} {rec.get('where', '')} - closed {_ago(int(now - ts))} ago"]))
-    return {"dotstr": ",".join(dots), "rows": "\n".join(rows), "closed": "\n".join(closed), "lights": lights,
-            "light": worst, "tip": tip, "sessions": sessions, "ts": int(now)}
+    return {"dotstr": ",".join(dots), "rows": "\n".join(rows), "closed": "\n".join(closed),
+            "usage_rows": "\n".join(usage_rows), "usage": usage_entries,
+            "toggle_rows": "\n".join(toggle_rows), "toggles": toggle_entries,
+            "lights": lights, "light": worst, "tip": tip, "sessions": sessions, "ts": int(now)}
 
 
 # ---------- close ----------
@@ -506,7 +1117,7 @@ def close_session(sid: str) -> tuple:
             how = f"SIGTERM pid {pid}"
         except ProcessLookupError:
             how = "already gone"
-    for _ in range(50):
+    for _ in range(30):
         if not _alive(rec):
             break
         time.sleep(0.1)
@@ -516,11 +1127,12 @@ def close_session(sid: str) -> tuple:
             how += " + SIGKILL"
         except ProcessLookupError:
             pass
-        time.sleep(0.5)
+        time.sleep(0.3)
     gone = not _alive(rec)
     if gone:
         _archive(path, rec, time.time())
     _cache["tmux_t"] = 0.0
+    _cache["agy_t"] = 0.0
     print(f"close {sid}: {how} -> {'gone' if gone else 'STILL ALIVE'}", file=sys.stderr, flush=True)
     return (200 if gone else 500), {"ok": gone, "how": how, "id": sid}
 
@@ -547,6 +1159,28 @@ def load_token() -> str:
 
 
 TOKEN = ""
+# who polls /status, one entry per source address + pill version (so an old and a new pill on one PC show apart):
+# {"from", "pill": version header, "ok": token accepted, "sent": a token header came, "last": ts, "polls": n}
+# (in memory; "is my pill even checking in?" = the "pills" list in /status)
+PILLS = {}
+PILLS_KEEP_S = 24 * 3600
+
+
+def _seen(addr: str, pill: str, ok: bool, sent_token: bool) -> None:
+    now = time.time()
+    pill = re.sub(r"[^\w.+-]", "", pill)[:32]
+    p = PILLS.setdefault((addr, pill), {"from": addr, "pill": pill, "polls": 0})
+    p.update(ok=ok, sent=sent_token, last=now, polls=p["polls"] + 1)
+    for k in [k for k, v in PILLS.items() if now - v["last"] > PILLS_KEEP_S]:
+        PILLS.pop(k, None)
+
+
+def _pills() -> list:
+    now = time.time()
+    return [{"from": v["from"], "pill": v["pill"] or "(no version: older pill or curl)",
+             "token": "ok" if v["ok"] else "wrong" if v["sent"] else "none sent",
+             "seen_s_ago": int(now - v["last"]), "polls": v["polls"]}
+            for v in sorted(PILLS.values(), key=lambda v: -v["last"])]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -575,9 +1209,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/status", "/"):
-            if not self._allowed():
+            ok = self._allowed()
+            _seen(self.client_address[0], self.headers.get("X-Agent-Lights-Pill", ""), ok,
+                  "X-Agent-Lights-Token" in self.headers)
+            if not ok:
                 return self._send(403, {"ok": False, "error": "forbidden: wrong or missing token"})
-            self._send(200, snapshot())
+            snap = snapshot()
+            snap["pills"] = _pills()
+            self._send(200, snap)
         elif path == "/health":
             self._send(200, b'{"ok":true}')
         else:
@@ -585,19 +1224,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlsplit(self.path)
-        if u.path != "/close":
+        if u.path not in ("/close", "/toggle"):
             return self._send(404, {"error": "not found"})
         if not self._allowed():
             return self._send(403, {"ok": False, "error": "forbidden: wrong or missing token"})
         n = min(int(self.headers.get("Content-Length") or 0), 4096)
         raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
         q = parse_qs(raw) if raw and not raw.lstrip().startswith("{") else {}
-        sid = (q.get("id") or parse_qs(u.query).get("id") or [""])[0]
+        qp = parse_qs(u.query)
+        body_json = {}
         if raw.lstrip().startswith("{"):
             try:
-                sid = str(json.loads(raw).get("id", ""))
+                body_json = json.loads(raw)
+                if not isinstance(body_json, dict):
+                    body_json = {}
             except Exception:
-                sid = ""
+                body_json = {}
+        sid = str(body_json.get("id") or (q.get("id") or qp.get("id") or [""])[0])
+        if u.path == "/toggle":
+            action = str(body_json.get("action") or (q.get("action") or qp.get("action") or ["toggle"])[0])
+            code, res = run_toggle(sid, action)
+            return self._send(code, res)
         code, res = close_session(sid)
         self._send(code, res)
 

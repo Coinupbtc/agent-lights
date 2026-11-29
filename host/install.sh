@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Agent Lights, Linux side (the machine your agents run on): hooks for whichever of Claude Code, Codex,
-# Cursor CLI, Grok CLI and Hermes Agent you have, plus the status server the pill polls.
+# Agent Lights, Linux side (the machine your agents run on): hooks for whichever of Antigravity CLI,
+# Claude Code, Codex, Cursor CLI, Grok CLI and Hermes Agent you have, plus the status server the pill polls.
 # Safe to re-run. Every config it edits is backed up first as <file>.bak-agent-lights-<time>.
 #
 #   bash host/install.sh                                # the usual
@@ -65,12 +65,62 @@ PY
 agents=()
 echo "Agent Lights: hooking the agents on this machine"
 
-# Claude Code: hooks merged into ~/.claude/settings.json
+# Antigravity CLI (agy): named hook block merged into ~/.gemini/config/hooks.json
+if command -v agy >/dev/null 2>&1 || [ -d "$HOME/.gemini/antigravity-cli" ]; then
+  agents+=(antigravity)
+  AGY_HOOKS="$HOME/.gemini/config/hooks.json"
+  mkdir -p "$(dirname "$AGY_HOOKS")"
+  [ -f "$AGY_HOOKS" ] && cp -a "$AGY_HOOKS" "$AGY_HOOKS.bak-agent-lights-$STAMP"
+  [ -s "$AGY_HOOKS" ] || echo '{}' > "$AGY_HOOKS"
+  r="$(python3 - "$AGY_HOOKS" "$HOOK --agent antigravity 2>/dev/null || true" <<'PY'
+import json, sys
+path, cmd = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    d = json.load(f)
+handler = {"type": "command", "command": cmd, "timeout": 3}
+block = {
+    "SessionStart": [dict(handler)],
+    "PreInvocation": [dict(handler)],
+    "PreToolUse": [{"matcher": "*", "hooks": [dict(handler)]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [dict(handler)]}],
+    "Stop": [dict(handler)],
+}
+if d.get("agent-lights") == block:
+    print("already in place")
+else:
+    d["agent-lights"] = block
+    with open(path, "w") as f:
+        json.dump(d, f, indent=2)
+    print("SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop")
+PY
+)"
+  echo "  Antigravity   hooks in ~/.gemini/config/hooks.json: $r"
+fi
+
+# Claude Code: hooks + usage statusLine merged into ~/.claude/settings.json
 if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
   agents+=(claude)
   r="$(merge_hooks "$HOME/.claude/settings.json" claude claude \
         SessionStart UserPromptSubmit PreToolUse PostToolUse Notification Stop SessionEnd)"
   echo "  Claude Code   hooks in ~/.claude/settings.json: $r"
+  rs="$(python3 - "$HOME/.claude/settings.json" "python3 $REPO/host/claude_statusline.py" <<'PY'
+import json, sys
+path, cmd = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    d = json.load(f)
+cur = d.get("statusLine")
+if isinstance(cur, dict) and "/host/claude_statusline.py" not in str(cur.get("command", "")):
+    print("kept existing custom statusLine")
+elif isinstance(cur, dict) and cur.get("command") == cmd:
+    print("already in place")
+else:
+    d["statusLine"] = {"type": "command", "command": cmd}
+    with open(path, "w") as f:
+        json.dump(d, f, indent=2)
+    print("installed (tracks 5h + weekly usage)")
+PY
+)"
+  echo "  Claude Code   usage statusLine: $rs"
 fi
 
 # Codex CLI: ~/.codex/hooks.json (Codex asks you to trust new hooks once, at its next start)
@@ -131,7 +181,7 @@ if command -v hermes >/dev/null 2>&1; then
   fi
 fi
 if [ ${#agents[@]} -eq 0 ]; then
-  echo "  No Claude Code, Codex, Cursor CLI, Grok CLI or Hermes found. Install one and run this again,"
+  echo "  No Antigravity, Claude Code, Codex, Cursor CLI, Grok CLI or Hermes found. Install one and run this again,"
   echo "  or wire any other agent by hand (README: Any other agent)."
 fi
 

@@ -37,6 +37,9 @@ def _self_proc(platform: str) -> dict:
 
 
 def _write(key: str, state: str, event: str, where: str, platform: str = "") -> None:
+    proc = _self_proc(platform)
+    if proc.get("term") is False:
+        return  # gateway / non-terminal runs are never shown on the pill
     os.makedirs(_dir(), exist_ok=True)
     p = _path(key)
     now = time.time()
@@ -48,7 +51,7 @@ def _write(key: str, state: str, event: str, where: str, platform: str = "") -> 
         pass
     rec = {"agent": "hermes", "state": state, "event": event, "where": where, "ts": now, "first_ts": first,
            "platform": platform or "cli"}
-    rec.update(_self_proc(platform))
+    rec.update(proc)
     tmp = f"{p}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
         json.dump(rec, f)

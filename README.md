@@ -9,6 +9,7 @@ One dot per agent session running in a terminal tab. Two Claude tabs = two Claud
 
 | Agent | 🟡 working | 🟢 done | 🔴 needs you |
 |---|---|---|---|
+| [Antigravity CLI (`agy`)](https://antigravity.google) | ✓ | ✓ (also after Esc) | questions (`ask_question`) and errors |
 | [Claude Code](https://docs.claude.com/en/docs/claude-code) | ✓ | ✓ (also after Esc) | permission prompts and questions |
 | [Codex CLI](https://github.com/openai/codex) | ✓ | ✓ (also after Esc) | approval prompts |
 | [Cursor CLI](https://cursor.com/cli) | ✓ | ✓ (also after Esc) | – (Cursor has no hook for its approval prompt yet) |
@@ -31,14 +32,19 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
 - **Click** = show your terminal (a normal Windows Terminal window with tabs) on top, **without taking the
   keyboard**: your game or movie keeps focus, so its sound keeps playing. Click into the terminal to type. Click the
   pill again to tuck it away, and the keyboard goes back to your game.
-- **Hover** = which dot is which: `C1 Claude: NEEDS YOU - api-server (8s)`.
-- **Drag** = move it. The pill itself never takes focus from your game or video.
-- **Right-click** = a row per dot:
+- **Hover** = highlight the dot under your cursor and see which is which: `C1 Claude: NEEDS YOU - api-server (8s)`.
+- **Drag** = move it. Default position sits to the left of Windows' Minimize/Maximize/Close buttons so it never blocks closing windows. The pill itself never takes focus from your game or video.
+- **Right-click** = right-clicking directly on a dot puts **1-click Open** and **1-click Close** for that dot right at the top:
   - **Open**: attach that session in a new tab. A session in a plain tab can be moved: it's stopped there and resumed here.
-  - **Close**: end that agent, after a "Yes, end it" right there in the menu.
+  - **Close / Quick close**: end that agent in one click (chats are always saved; Reopen brings them back).
   - **Close all with no window**: clear the hollow rings.
+  - **Close terminal window**: cleanly dismiss the Agent Lights terminal window.
   - **Reopen a closed session**: the last 10 from the past day. It runs the agent's own resume command
-    (`claude --resume`, `codex resume`, `agent --resume`, ...) inside tmux.
+    (`agy --resume`, `claude --resume`, `codex resume`, `agent --resume`, ...) inside tmux.
+  - **Terminal transparency & scale**: make your Windows Terminal / PowerShell overlay semi-transparent (`15%`–`100%`) so you can see your game or video right through it, and scale the terminal window size (`35%`–`100%` of screen or keep manual size) with presets or live sliders. `Ctrl + Mouse Wheel` over the pill adjusts terminal transparency live; `Shift + Mouse Wheel` scales the terminal window.
+  - **Usage battery % (active services only)**: shows compact 5-hour and weekly battery gauges on the right side of the pill whenever you have an active Antigravity or Claude Code session (hidden automatically when that service has no open tab). Hover the battery meters for reset timers, model group breakdowns, and AI credits; toggle anytime under **Pill colors & style → Show usage battery**.
+  - **1-click toggle chips (e.g. Cloud Orch)**: optional on/off chips on the pill backed by any script on your Linux machine (`status`, `on`, `off`, `toggle`) — for example, toggling a cloud orchestrator / local worker setup regardless of provider (Claude, Grok, Gemini, Codex, or local LLM). Hide or show anytime under **Pill colors & style → Show on/off buttons**.
+  - **Pill colors & style**: choose **Rave Neon** (glowing laser-green / pulsing solar-gold / blazing magenta-crimson LEDs + synthwave gradient rim) or **Classic**, adjust pill scale (`80%`–`175%`), background tint (`0%` clear to `100%` solid, `Alt + Wheel`), tint color, opacity, and border.
 
 Background agents, cron jobs, headless runs (`claude -p`, `codex exec`) and the Codex or Cursor desktop apps never
 get a dot. Only sessions in a terminal you're actually sitting in front of do.
@@ -60,7 +66,7 @@ git clone https://github.com/Coinupbtc/agent-lights.git ~/agent-lights
 bash ~/agent-lights/host/install.sh
 ```
 
-It hooks into whichever of Claude Code, Codex, Cursor CLI, Grok CLI and Hermes you have. Every config it edits is
+It hooks into whichever of Antigravity CLI, Claude Code, Codex, Cursor CLI, Grok CLI and Hermes you have. Every config it edits is
 backed up first, and your other hooks are left alone. Installed another agent later? Run it again. It also starts a
 small status server (`agent-lights.service`, port 8777), and ends by printing one line to paste on Windows, with
 your address and token filled in.
@@ -115,6 +121,25 @@ Add `tags` to pick your own (one to three characters):
 
 The server rereads it on its own; the pill updates within a couple of seconds.
 
+### Optional: 1-click toggle chips (e.g. Cloud Orch)
+
+Add a `toggles` list to `~/.config/agent-lights/config.json` to put 1-click on/off chips right on the pill — handy for toggling a cloud-orchestrator / local-executor bridge, an MCP worker, or any background mode without leaving your game or movie:
+
+```json
+{
+  "toggles": [
+    {
+      "id": "cloud-orch",
+      "label": "Cloud Orch",
+      "name": "Cloud Orchestrator",
+      "cmd": "~/bin/toggle-cloud-orch.sh"
+    }
+  ]
+}
+```
+
+The command receives `status`, `on`, `off`, or `toggle` as `$1` and prints one JSON line such as `{"on": true, "ready": true, "detail": "Cloud Orch ON"}`.
+
 ### Any other agent
 
 Anything that can run a command when it starts working, finishes or waits for you can drive a dot:
@@ -157,6 +182,16 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
   tries each address you gave in order (e.g. Tailscale first, then LAN). Open writes a small `.cmd` that runs
   `ssh -t <host> ~/.local/bin/agent-lights-open <session>` in a new tab of its own Windows Terminal window.
 - Nothing hooks into games or video players. It's an ordinary top-most desktop window.
+
+## If the pill looks wrong
+
+- **Is it checking in?** On the Linux machine:
+  `curl -s -H "X-Agent-Lights-Token: $(cat ~/.config/agent-lights/token)" localhost:8777/status | python3 -m json.tool | grep -A6 '"pills"'`
+  lists every pill that polled in the last 24 h: its address, version, and whether its token was ok, wrong or
+  not sent at all. Not listed = the pill isn't running or can't reach this machine.
+- **What does the pill say?** On Windows: `%APPDATA%\AgentLights\pill.log` has one line per start, each change between
+  connected and can't reach (with the reason), and any error. `install.ps1` prints the pill's first word when it starts it.
+- A red edge with grey rings = it can't reach the machine, or the token is wrong (hover the pill for which).
 
 ## Uninstall
 

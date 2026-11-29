@@ -26,9 +26,9 @@ import time
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
 STATES = ("working", "done", "needs_you", "error", "ended")
 
-# event names, lower-cased, across agents (Claude Code / Codex / Grok: PascalCase; Cursor: camelCase;
-# Gemini CLI: BeforeAgent ...)
-START = {"userpromptsubmit", "beforesubmitprompt", "beforeagent", "pretooluse", "beforetool",
+# event names, lower-cased, across agents (Claude Code / Codex / Grok / Antigravity: PascalCase;
+# Cursor: camelCase; Gemini CLI: BeforeAgent ...)
+START = {"userpromptsubmit", "beforesubmitprompt", "beforeagent", "preinvocation", "pretooluse", "beforetool",
          "beforeshellexecution", "beforemcpexecution"}
 # after-tool events keep a turn yellow (and clear a red permission prompt) but never start one: Cursor
 # sends a late postToolUseFailure after the turn already stopped
@@ -36,7 +36,7 @@ AFTER = {"posttooluse", "posttoolusefailure", "aftertool", "aftershellexecution"
          "afterfileedit"}
 DONE = {"stop", "stopcancelled", "afteragent", "interrupt"}   # Interrupt: Codex 0.150+, Esc
 # the agent asks you something through a tool: red until the answer comes back (PostToolUse)
-QUESTION_TOOLS = {"askuserquestion", "request_user_input"}
+QUESTION_TOOLS = {"askuserquestion", "request_user_input", "ask_question", "ask_permission"}
 ERROR = {"stopfailure"}
 ASK = {"permissionrequest"}            # Codex: its approval dialog is on screen
 OPEN = {"sessionstart"}
@@ -45,6 +45,7 @@ END = {"sessionend"}
 WRAPPERS = {"sh", "bash", "dash", "zsh", "fish", "python3", "python", "env", "timeout", "nice", "nohup", "uv"}
 # how to tell which agent ran us, from the process (comm / program names / binary path)
 SIGNS = (("claude", "claude"), ("codex", "codex"), ("cursor", "cursor-agent"), ("gemini", "gemini"),
+         ("antigravity", "agy"), ("antigravity", "antigravity"),
          ("opencode", "opencode"), ("qwen", "qwen"), ("grok", "grok"), ("copilot", "copilot"))
 
 
@@ -175,6 +176,37 @@ def _codex_window(sid: str, cwd: str, transcript: str, prev: dict) -> dict:
     return best[1] if best else {}
 
 
+def _headless(agent: str, pid: int) -> bool:
+    """True for non-interactive CLI runs (--print / -p / acp / exec) even if invoked inside a pty."""
+    args = _argv(pid)[1:]
+    if agent == "antigravity":
+        return any(a in ("-p", "--print", "--prompt", "acp", "remote-control")
+                   or a.startswith(("-p=", "--print=", "--prompt=")) for a in args)
+    if agent == "claude":
+        return any(a in ("-p", "--print") or a.startswith(("-p=", "--print=")) for a in args)
+    if agent == "codex":
+        return bool(args) and args[0] == "exec"
+    return False
+
+
+def _agy_presence_ids(pid: int) -> set:
+    """Open presence/<conversationId>.lock fds on an agy process = its active foreground conversation(s).
+    Subagents share the agy process without a presence lock, so this keeps subagent hooks off the pill."""
+    ids = set()
+    try:
+        fd_dir = f"/proc/{pid}/fd"
+        for name in os.listdir(fd_dir):
+            try:
+                target = os.readlink(os.path.join(fd_dir, name))
+            except OSError:
+                continue
+            if target.endswith(".lock") and "/presence/" in target:
+                ids.add(os.path.basename(target)[:-5])
+    except OSError:
+        pass
+    return ids
+
+
 def _background(pid: int) -> bool:
     """Claude background sessions run under a `bg-pty-host` (it has a pty, but it isn't a tab)."""
     for _ in range(8):
@@ -224,7 +256,8 @@ def _state(event: str, data: dict, prev: dict):
         # mid-session: leave a session we already know alone.
         return "done" if was in (None, "ended") else None
     if ev in START:
-        if ev == "pretooluse" and str(data.get("tool_name") or "").lower() in QUESTION_TOOLS:
+        tool = str(data.get("tool_name") or (data.get("toolCall") or {}).get("name") or "").lower()
+        if ev == "pretooluse" and tool in QUESTION_TOOLS:
             return "needs_you"
         return "working"
     if ev in AFTER:
@@ -232,11 +265,15 @@ def _state(event: str, data: dict, prev: dict):
     if ev in ASK:
         return "needs_you"
     if ev in DONE:
-        status = str(data.get("status") or "")
+        status = str(data.get("status") or "").lower()
+        term_reason = str(data.get("terminationReason") or data.get("termination_reason") or "").upper()
+        err = str(data.get("error") or "").strip()
         if status == "error":
             # Cursor: Esc sends stop "aborted" and then stop "error" a moment later; that pair is just a stop
             if prev.get("event", "").lower() == "stop" and time.time() - float(prev.get("ts", 0)) < 10:
                 return None
+            return "error"
+        if term_reason in ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED") or err:
             return "error"
         return "done"
     if ev in ERROR:
@@ -263,7 +300,8 @@ def main() -> None:
     else:
         data = json.load(sys.stdin)
         event = str(data.get("hook_event_name") or data.get("hookEventName") or "")
-    sid = _arg("--session") or data.get("session_id") or data.get("sessionId") or data.get("conversation_id")
+    sid = (_arg("--session") or data.get("session_id") or data.get("sessionId")
+           or data.get("conversation_id") or data.get("conversationId"))
     try:
         proc = _agent_proc()
     except Exception:
@@ -273,13 +311,30 @@ def main() -> None:
         who = "cursor"   # Cursor also runs Claude Code's hooks, with its own payload
     if who and who != agent and not given:
         return  # another agent replaying this one's hooks
+    if proc.get("pid") and proc.get("term") and _headless(agent, proc["pid"]):
+        proc["term"] = False
+    if agent == "antigravity" and proc.get("pid") and sid and not given:
+        fg = _agy_presence_ids(proc["pid"])
+        if fg and str(sid) not in fg:
+            return  # Antigravity subagent inside the same process: leave the main conversation's dot alone
     if not sid:
         # --state without --session: one dot per agent process
         sid = f"p{proc['pid']}" if proc.get("pid") else "unknown"
     sid = str(sid).replace("/", "_")[:80]
     path = os.path.join(STATE_DIR, f"{agent}-{sid}.json")
     prev = _current(path)
-    roots = data.get("workspace_roots") or []
+    # replace any pre-prompt placeholder (antigravity-p<pid>.json) when the real conversation id arrives
+    if proc.get("pid") and sid != f"p{proc['pid']}":
+        ph = os.path.join(STATE_DIR, f"{agent}-p{proc['pid']}.json")
+        if os.path.exists(ph):
+            ph_rec = _current(ph)
+            if not prev and str(ph_rec.get("pid")) == str(proc["pid"]):
+                prev = {"first_ts": ph_rec.get("first_ts")} if ph_rec.get("first_ts") else {}
+            try:
+                os.remove(ph)
+            except OSError:
+                pass
+    roots = data.get("workspace_roots") or data.get("workspacePaths") or []
     cwd = _arg("--cwd") or data.get("cwd") or (roots[0] if roots and isinstance(roots, list) else "") or \
         proc.get("proc_cwd") or ""
     if agent == "codex" and proc.get("pid") and not proc.get("term") and "app-server" in _argv(proc["pid"]):
@@ -307,7 +362,7 @@ def main() -> None:
     }
     # Claude and Codex fire no hook when you press Esc, so the server reads the transcript tail to turn
     # a stuck "working" back into "done".
-    tx = data.get("transcript_path") or prev.get("transcript")
+    tx = data.get("transcript_path") or data.get("transcriptPath") or prev.get("transcript")
     if tx:
         rec["transcript"] = str(tx)
     rec.update(proc)

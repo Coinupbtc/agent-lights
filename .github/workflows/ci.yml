@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile-check Python host and Hermes hooks
+        run: python -m py_compile host/*.py hermes/agent-lights/*.py
+      - name: Syntax-check shell scripts
+        run: bash -n host/install.sh host/uninstall.sh host/agent-lights-open
+      - name: Parse-check PowerShell client scripts
+        shell: pwsh
+        run: |
+          foreach ($f in @("windows/AgentLights.ps1", "windows/install.ps1")) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$f`: $_" }
+              exit 1
+            }
+            Write-Host "OK: $f"
+          }

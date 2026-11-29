@@ -41,6 +41,9 @@ for ev, groups in list(d.get("hooks", {}).items()):
         d["hooks"][ev] = keep
     else:
         del d["hooks"][ev]
+sl = d.get("statusLine")
+if isinstance(sl, dict) and "/host/claude_statusline.py" in str(sl.get("command", "")):
+    del d["statusLine"]
 with open(path, "w") as f:
     json.dump(d, f, indent=2)
 print(f"{label}: removed {n} hook entries")
@@ -49,6 +52,23 @@ PY
 strip_hooks "$HOME/.claude/settings.json" "Claude Code"
 strip_hooks "${CODEX_HOME:-$HOME/.codex}/hooks.json" "Codex"
 strip_hooks "$HOME/.cursor/hooks.json" "Cursor CLI"
+
+if [ -f "$HOME/.gemini/config/hooks.json" ]; then
+  cp -a "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/config/hooks.json.bak-agent-lights-$STAMP"
+  python3 - "$HOME/.gemini/config/hooks.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    d = json.load(f)
+if "agent-lights" in d:
+    del d["agent-lights"]
+    with open(path, "w") as f:
+        json.dump(d, f, indent=2)
+    print("Antigravity: removed agent-lights hook block")
+else:
+    print("Antigravity: no agent-lights hook block found")
+PY
+fi
 
 rm -f "$HOME/.grok/hooks/agent-lights.json" && echo "Grok: hooks file removed"
 
