@@ -92,7 +92,7 @@ MY_UID = os.getuid()
 _cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0}
 _toggle_lock = threading.Lock()
 _toggle_cache = {"ts": 0.0, "entries": [], "rows": []}
-TOGGLE_POLL_S = 3.0
+TOGGLE_POLL_S = 10.0
 TOGGLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _usage_lock = threading.Lock()
 _usage_state = {
@@ -264,7 +264,7 @@ BOOT = _boot_time()
 def _tmux_panes() -> dict:
     """pane_pid -> {target, pane, session, attached} for every tmux pane (cached ~1.5 s)."""
     now = time.time()
-    if now - _cache["tmux_t"] < 1.5:
+    if now - _cache["tmux_t"] < 5.0:
         return _cache["tmux"]
     panes = {}
     try:
@@ -455,7 +455,7 @@ def _discover_agy(now: float, tracked_procs: set) -> bool:
     """Antigravity CLI fires SessionStart on the first prompt, not on TUI launch. Record any live
     interactive `agy` terminal tab that hasn't fired a hook yet so it shows up green right away (and
     already-open tabs show up immediately). Returns True if any new session file was written."""
-    if now - _cache["agy_t"] < 2.0:
+    if now - _cache["agy_t"] < 6.0:
         return False
     _cache["agy_t"] = now
     added = False
@@ -939,10 +939,14 @@ def _toggle_specs(cfg: dict) -> list:
     return specs
 
 
+TOGGLE_ACTION_RE = re.compile(r"^(toggle|on|off|status|up|down|standard|set:(?:100|[1-9]?\d))$")
+
+
 def _run_toggle_cmd(cmd: str, action: str, timeout: float = 10.0) -> dict | None:
     try:
+        argv = [cmd, "set", action.split(":", 1)[1]] if action.startswith("set:") else [cmd, action]
         r = subprocess.run(
-            [cmd, action],
+            argv,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
         )
         if r.returncode != 0 or not r.stdout.strip():
@@ -951,6 +955,15 @@ def _run_toggle_cmd(cmd: str, action: str, timeout: float = 10.0) -> dict | None
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _opt_int(val, default: int, lo: int = -1, hi: int = 100) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, list]:
@@ -966,14 +979,24 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
         is_on = bool(st.get("on", False))
         ready = bool(st.get("ready", is_on))
         detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
-        entries.append({
+        level = _opt_int(st.get("level"), -1, -1, 100)
+        step = _opt_int(st.get("step"), 0, 0, 50)
+        standard = _opt_int(st.get("standard"), -1, -1, 100)
+        entry = {
             "id": sp["id"],
             "label": sp["label"],
             "name": sp["name"],
             "on": is_on,
             "ready": ready,
             "detail": detail,
-        })
+        }
+        if level >= 0:
+            entry["level"] = level
+        if step > 0:
+            entry["step"] = step
+        if standard >= 0:
+            entry["standard"] = standard
+        entries.append(entry)
         rows.append("\t".join(_clean(x) for x in [
             sp["id"],
             sp["label"],
@@ -981,6 +1004,9 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
             "1" if is_on else "0",
             "1" if ready else "0",
             detail,
+            str(level) if level >= 0 else "",
+            str(step) if step > 0 else "",
+            str(standard) if standard >= 0 else "",
         ]))
     with _toggle_lock:
         _toggle_cache["ts"] = now
@@ -993,7 +1019,7 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
     """-> (http code, result dict). Runs a toggle declared in ~/.config/agent-lights/config.json."""
     if not TOGGLE_ID_RE.match(tid or ""):
         return 400, {"ok": False, "error": "bad toggle id"}
-    if action not in ("toggle", "on", "off", "status"):
+    if not TOGGLE_ACTION_RE.match(action or ""):
         return 400, {"ok": False, "error": "bad toggle action"}
     cfg = _config()
     match = next((s for s in _toggle_specs(cfg) if s["id"] == tid), None)
@@ -1004,8 +1030,11 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
         return 500, {"ok": False, "error": f"toggle command failed for {tid}"}
     with _toggle_lock:
         _toggle_cache["ts"] = 0.0
-    print(f"toggle {tid} ({action}) -> on={res.get('on')} ready={res.get('ready')}", file=sys.stderr, flush=True)
-    return 200, {
+    level = _opt_int(res.get("level"), -1, -1, 100)
+    step = _opt_int(res.get("step"), 0, 0, 50)
+    standard = _opt_int(res.get("standard"), -1, -1, 100)
+    print(f"toggle {tid} ({action}) -> on={res.get('on')} ready={res.get('ready')} level={level}", file=sys.stderr, flush=True)
+    out = {
         "ok": True,
         "id": tid,
         "label": match["label"],
@@ -1014,6 +1043,13 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
         "ready": bool(res.get("ready", bool(res.get("on", False)))),
         "detail": str(res.get("detail") or ""),
     }
+    if level >= 0:
+        out["level"] = level
+    if step > 0:
+        out["step"] = step
+    if standard >= 0:
+        out["standard"] = standard
+    return 200, out
 
 
 def snapshot() -> dict:
