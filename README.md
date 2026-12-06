@@ -32,7 +32,8 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
 - **Click** = show your terminal (a normal Windows Terminal window with tabs) on top, **without taking the
   keyboard**: your game or movie keeps focus, so its sound keeps playing. Click into the terminal to type. Click the
   pill again to tuck it away, and the keyboard goes back to your game.
-- **Hover** = highlight the dot under your cursor and see which is which: `C1 Claude: NEEDS YOU - api-server (8s)`.
+- **Hover** = opens a click-through **Neon Glass HUD** card below the pill (zero focus steal over games) showing the colored status badge, agent & folder details, usage bars, or a live overview of all sessions.
+- **Dot shortcuts** = **Shift + Click** a dot to jump straight into that session; **Middle-click** a dot to close it in one click.
 - **Drag** = move it. Default position sits to the left of Windows' Minimize/Maximize/Close buttons so it never blocks closing windows. The pill itself never takes focus from your game or video.
 - **Right-click** = right-clicking directly on a dot puts **1-click Open** and **1-click Close** for that dot right at the top:
   - **Open**: attach that session in a new tab. A session in a plain tab can be moved: it's stopped there and resumed here.
@@ -44,7 +45,7 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
   - **Terminal transparency & scale**: make your Windows Terminal / PowerShell overlay semi-transparent (`15%`–`100%`) so you can see your game or video right through it, and scale the terminal window size (`35%`–`100%` of screen or keep manual size) with presets or live sliders. `Ctrl + Mouse Wheel` over the pill adjusts terminal transparency live; `Shift + Mouse Wheel` scales the terminal window.
   - **Usage battery % (active services only)**: shows compact 5-hour and weekly battery gauges on the right side of the pill whenever you have an active Antigravity or Claude Code session (hidden automatically when that service has no open tab). Hover the battery meters for reset timers, model group breakdowns, and AI credits; toggle anytime under **Pill colors & style → Show usage battery**.
   - **1-click toggle chips (e.g. Cloud Orch)**: optional on/off chips on the pill backed by any script on your Linux machine (`status`, `on`, `off`, `toggle`) — for example, toggling a cloud orchestrator / local worker setup regardless of provider (Claude, Grok, Gemini, Codex, or local LLM). Hide or show anytime under **Pill colors & style → Show on/off buttons**.
-  - **Pill colors & style**: choose **Rave Neon** (glowing laser-green / pulsing solar-gold / blazing magenta-crimson LEDs + synthwave gradient rim) or **Classic**, adjust pill scale (`80%`–`175%`), background tint (`0%` clear to `100%` solid, `Alt + Wheel`), tint color, opacity, and border.
+  - **Pill colors & style**: choose **Rave Neon** (constant 1.8 Hz flashing red alert + expanding sonar ring + full-pill crimson alert border, orbiting solar-gold comet for working yellow, serene emerald-cyan aurora breath + `yellow → green` completion sparkle burst, acrylic glass sheen, and cached neon bloom sprites) or **Classic**; toggle **Zen auto-dim when calm** (softly fades to 58% when idle/green and snaps to 100% on red, completion burst, or hover); adjust pill scale (`80%`–`175%`), background tint (`0%` clear to `100%` solid, `Alt + Wheel`), tint color, opacity, and border.
 
 Background agents, cron jobs, headless runs (`claude -p`, `codex exec`) and the Codex or Cursor desktop apps never
 get a dot. Only sessions in a terminal you're actually sitting in front of do.

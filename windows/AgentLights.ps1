@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.11.28b"
+$PillVersion = "2026.12.06b"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -478,7 +478,7 @@ public class AgentLightsPill : Form {
     int renderedSeq = -1;
     bool dirty = true;
     int animTick = 0;
-    string lastTipText = "";
+    Stopwatch animClock = Stopwatch.StartNew();
     int hoverIdx = -1;
     string hoverUsageAgent = "";
     string hoverToggleId = "";
@@ -502,12 +502,20 @@ public class AgentLightsPill : Form {
     bool showBorder = true;
     bool showUsage = true;                 // true = show 5h & weekly battery % when a supported service is active
     bool showToggles = true;               // true = show 1-click toggle chips (e.g. Cloud Orch) on the pill
+    bool zenAutoDim = true;                // true = softly dim when calm/unhovered; snap 100% on red, burst, or hover
     SettingsDialog settingsDlg = null;
 
     public int OverallAlpha { get { return overallAlpha; } }
 
     Point downAt; Point formAt; bool dragging; bool mouseDown;
-    ToolTip tt = new ToolTip();
+    bool mouseInside = false;
+    double zenFactor = 1.0;
+    bool prevColorsReady = false;
+    Dictionary<string, string> prevDotColors = new Dictionary<string, string>();
+    Dictionary<string, double> doneBurstStart = new Dictionary<string, double>();
+    Bitmap glowSprite = null;
+    NeonHudForm hud = null;
+    string lastHudKey = "";
     System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
     System.Windows.Forms.Timer adoptTimer = new System.Windows.Forms.Timer();
     Font labelFont = new Font("Segoe UI", 8f, FontStyle.Bold);
@@ -549,12 +557,12 @@ public class AgentLightsPill : Form {
 
     // scaled metrics for pillScale (80..175%)
     int Sc(int basePx) { return Math.Max(1, (int)Math.Round(basePx * (pillScale / 100.0))); }
-    int DotPx { get { return Sc(12); } }
-    int DotGapPx { get { return Sc(5); } }
+    int DotPx { get { return Sc(13); } }
+    int DotGapPx { get { return Sc(7); } }
     int LabelWPx { get { return Sc(13); } }
     int GroupGapPx { get { return Sc(11); } }
     int PadPx { get { return Sc(12); } }
-    int PillH { get { return Sc(raveMode ? 32 : 28); } }
+    int PillH { get { return Sc(raveMode ? 36 : 28); } }
     int BattW { get { return Sc(46); } }
     int BattH { get { return Sc(8); } }
     int BattGapPx { get { return Sc(7); } }
@@ -595,14 +603,12 @@ public class AgentLightsPill : Form {
         StartPosition = FormStartPosition.Manual;
         Size = new Size(WidthFor(FromDotstr(dotstr)), PillH);
         Location = LoadPos();
-        tt.InitialDelay = 200;
-        tt.AutoPopDelay = 12000;
 
         ContextMenu cm = new ContextMenu();
-        cm.Popup += delegate { BuildMenu(cm); };
+        cm.Popup += delegate { HideHud(); BuildMenu(cm); };
         ContextMenu = cm;
 
-        uiTimer.Interval = 140;
+        uiTimer.Interval = 60;
         uiTimer.Tick += delegate { UpdateVisuals(true); };
         uiTimer.Start();
 
@@ -637,9 +643,10 @@ public class AgentLightsPill : Form {
 
     protected override void OnFormClosed(FormClosedEventArgs e) {
         try { if (settingsDlg != null && !settingsDlg.IsDisposed) settingsDlg.Close(); } catch { }
+        try { if (hud != null && !hud.IsDisposed) { hud.HideHud(); hud.Close(); hud.Dispose(); } } catch { }
         try { uiTimer.Stop(); uiTimer.Dispose(); } catch { }
         try { adoptTimer.Stop(); adoptTimer.Dispose(); } catch { }
-        try { tt.Dispose(); } catch { }
+        try { if (glowSprite != null) { glowSprite.Dispose(); glowSprite = null; } } catch { }
         try { if (labelFont != null) labelFont.Dispose(); } catch { }
         try { if (microFont != null) microFont.Dispose(); } catch { }
         try { pollWake.Close(); } catch { }
@@ -648,6 +655,7 @@ public class AgentLightsPill : Form {
 
     // ---------- appearance & terminal controls ----------
     static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+    static double Clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
     static string HexColor(Color c) { return string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B); }
 
     void LoadAppearance() {
@@ -683,15 +691,18 @@ public class AgentLightsPill : Form {
             if (mu.Success) showUsage = mu.Groups[1].Value == "true";
             Match mtg = Regex.Match(raw, "\"showToggles\"\\s*:\\s*(true|false)");
             if (mtg.Success) showToggles = mtg.Groups[1].Value == "true";
+            Match mzd = Regex.Match(raw, "\"zenAutoDim\"\\s*:\\s*(true|false)");
+            if (mzd.Success) zenAutoDim = mzd.Groups[1].Value == "true";
         } catch { }
     }
 
     void SaveAppearance() {
         try {
             string json = string.Format(
-                "{{\"termOpacity\":{0},\"termScale\":{1},\"raveMode\":{2},\"pillScale\":{3},\"bgAlpha\":{4},\"opacity\":{5},\"tint\":\"{6}\",\"showBorder\":{7},\"showUsage\":{8},\"showToggles\":{9}}}\r\n",
+                "{{\"termOpacity\":{0},\"termScale\":{1},\"raveMode\":{2},\"pillScale\":{3},\"bgAlpha\":{4},\"opacity\":{5},\"tint\":\"{6}\",\"showBorder\":{7},\"showUsage\":{8},\"showToggles\":{9},\"zenAutoDim\":{10}}}\r\n",
                 termOpacity, termScale, raveMode ? "true" : "false", pillScale, bgAlpha, overallAlpha,
-                HexColor(tintColor), showBorder ? "true" : "false", showUsage ? "true" : "false", showToggles ? "true" : "false");
+                HexColor(tintColor), showBorder ? "true" : "false", showUsage ? "true" : "false", showToggles ? "true" : "false",
+                zenAutoDim ? "true" : "false");
             string tmp = appearFile + ".tmp";
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             if (File.Exists(appearFile)) File.Delete(appearFile);
@@ -732,6 +743,8 @@ public class AgentLightsPill : Form {
     }
 
     public void ResetAllAppearance() {
+        zenAutoDim = true;
+        zenFactor = 1.0;
         SetTerminalStyle(88, 0, false, false);
         SetPillAppearance(true, 100, 80, 100, Color.FromArgb(16, 14, 24), true, true, true, true);
     }
@@ -1019,11 +1032,60 @@ public class AgentLightsPill : Form {
     }
 
     // ---------- visual update & true per-pixel alpha rave rendering ----------
+    bool HasActiveDoneBurst(double nowSec) {
+        if (doneBurstStart.Count == 0) return false;
+        List<string> expired = null;
+        foreach (KeyValuePair<string, double> kv in doneBurstStart) {
+            if (nowSec - kv.Value >= 1.40) {
+                if (expired == null) expired = new List<string>();
+                expired.Add(kv.Key);
+            }
+        }
+        if (expired != null) {
+            for (int i = 0; i < expired.Count; i++) doneBurstStart.Remove(expired[i]);
+        }
+        return doneBurstStart.Count > 0;
+    }
+
+    void TrackTransitions(DotRow[] cur, double nowSec) {
+        if (!reachable || cur == null) {
+            prevColorsReady = false;
+            prevDotColors.Clear();
+            doneBurstStart.Clear();
+            return;
+        }
+        HashSet<string> alive = new HashSet<string>();
+        for (int i = 0; i < cur.Length; i++) {
+            string id = cur[i].Id;
+            if (id.Length == 0) continue;
+            alive.Add(id);
+            string prev;
+            if (prevColorsReady && prevDotColors.TryGetValue(id, out prev)) {
+                if (prev == "yellow" && cur[i].Color == "green") {
+                    doneBurstStart[id] = nowSec;
+                }
+            }
+            prevDotColors[id] = cur[i].Color;
+        }
+        if (prevDotColors.Count > alive.Count) {
+            List<string> gone = new List<string>();
+            foreach (string k in prevDotColors.Keys) {
+                if (!alive.Contains(k)) gone.Add(k);
+            }
+            for (int i = 0; i < gone.Count; i++) {
+                prevDotColors.Remove(gone[i]);
+                doneBurstStart.Remove(gone[i]);
+            }
+        }
+        prevColorsReady = true;
+    }
+
     bool HasAnimated(DotRow[] all) {
         if (!reachable) return false;
+        if (HasActiveDoneBurst(animClock.Elapsed.TotalSeconds)) return true;
         foreach (DotRow r in all) {
             if (r.Color == "red") return true;
-            if (raveMode && r.Color == "yellow") return true;
+            if (raveMode && (r.Color == "yellow" || r.Color == "green")) return true;
         }
         if (raveMode) {
             foreach (UsageRow u in CurrentUsage()) {
@@ -1033,52 +1095,451 @@ public class AgentLightsPill : Form {
         return false;
     }
 
-    string BuildTooltip() {
-        string baseTip = tip;
-        if (reachable && hoverToggleId.Length > 0) {
-            foreach (ToggleRow tg in CurrentToggles()) {
-                if (tg.Id == hoverToggleId) {
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append("> " + tg.Name + ": " + (tg.On ? "ON" : "OFF") + "\n");
-                    if (tg.Detail.Length > 0) sb.Append("  " + tg.Detail + "\n");
-                    sb.Append("  Left-click this button to turn " + (tg.On ? "OFF" : "ON") + "\n");
-                    return sb.ToString() + "\n" + baseTip;
+    // ---------- custom click-through Neon Glass Hover HUD (never steals focus from games) ----------
+    class HudLine {
+        public Color DotColor;
+        public string Text;
+        public int BarPct; // -1 = no bar, 0..100 = inline mini bar
+        public HudLine(Color dotCol, string text, int barPct) {
+            DotColor = dotCol; Text = text; BarPct = barPct;
+        }
+    }
+
+    class NeonHudForm : Form {
+        const int WS_EX_TRANSPARENT = 0x00000020;
+        const int SW_HIDE = 0;
+        Font titleFont = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+        Font badgeFont = new Font("Segoe UI", 7.2f, FontStyle.Bold);
+        Font bodyFont = new Font("Segoe UI", 8.3f, FontStyle.Regular);
+        Font hintFont = new Font("Segoe UI", 7.3f, FontStyle.Regular);
+        bool shown = false;
+
+        public NeonHudForm() {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(1, 1);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams {
+            get {
+                CreateParams cp = base.CreateParams;
+                // TOOLWINDOW | NOACTIVATE | TOPMOST | LAYERED | TRANSPARENT (click-through, zero focus steal)
+                cp.ExStyle |= 0x00000080 | 0x08000000 | 0x00000008 | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                return cp;
+            }
+        }
+
+        public void HideHud() {
+            if (!shown) return;
+            shown = false;
+            if (IsHandleCreated) ShowWindow(Handle, SW_HIDE);
+        }
+
+        public bool ShowCard(int anchorCenterX, Rectangle pillBounds, Rectangle workArea,
+                             string title, string badge, Color accent, bool showHeaderDot,
+                             List<HudLine> lines, string footer, bool lightBg, bool rave) {
+            IntPtr h = Handle; // ensure layered window handle exists without activating
+            if (h == IntPtr.Zero) return false;
+
+            int padX = 12, padY = 9;
+            int maxW = 385, minW = 195;
+            int headerH = 22;
+            int lineH = 18;
+            int footerH = footer.Length > 0 ? 18 : 0;
+
+            int contentW = minW;
+            using (Bitmap meas = new Bitmap(1, 1))
+            using (Graphics mg = Graphics.FromImage(meas)) {
+                int tw = (int)Math.Ceiling(mg.MeasureString(title, titleFont).Width) + (showHeaderDot ? 18 : 0);
+                if (badge.Length > 0) tw += (int)Math.Ceiling(mg.MeasureString(badge, badgeFont).Width) + 22;
+                if (tw > contentW) contentW = tw;
+                for (int i = 0; i < lines.Count; i++) {
+                    int lw = (int)Math.Ceiling(mg.MeasureString(lines[i].Text, bodyFont).Width) +
+                             (!lines[i].DotColor.IsEmpty ? 15 : 0) +
+                             (lines[i].BarPct >= 0 ? 58 : 0);
+                    if (lw > contentW) contentW = lw;
+                }
+                if (footer.Length > 0) {
+                    int fw = (int)Math.Ceiling(mg.MeasureString(footer, hintFont).Width);
+                    if (fw > contentW) contentW = fw;
+                }
+            }
+
+            int w = Clamp(contentW + padX * 2, minW, maxW);
+            int cardH = padY * 2 + headerH + (lines.Count > 0 ? 4 + lines.Count * lineH : 0) + (footerH > 0 ? 6 + footerH : 0);
+            int bw = w + 6, bh = cardH + 6; // 3px outer glow margin on all sides
+
+            int x = anchorCenterX - bw / 2;
+            if (x < workArea.Left + 6) x = workArea.Left + 6;
+            if (x + bw > workArea.Right - 6) x = workArea.Right - bw - 6;
+            int y = pillBounds.Bottom + 5;
+            if (y + bh > workArea.Bottom - 6) {
+                y = pillBounds.Top - bh - 5;
+                if (y < workArea.Top + 6) y = workArea.Top + 6;
+            }
+
+            using (Bitmap bmp = new Bitmap(bw, bh, PixelFormat.Format32bppPArgb)) {
+                using (Graphics g = Graphics.FromImage(bmp)) {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                    RectangleF card = new RectangleF(3f, 3f, w - 1f, cardH - 1f);
+                    Color bgCol = lightBg ? Color.FromArgb(242, 240, 244, 252) : Color.FromArgb(238, 13, 13, 22);
+                    using (SolidBrush bg = new SolidBrush(bgCol))
+                        DrawRoundedRect(g, null, bg, card.X, card.Y, card.Width, card.Height, 10f);
+
+                    // subtle top glass sheen
+                    if (rave) {
+                        using (LinearGradientBrush sg = new LinearGradientBrush(
+                            new RectangleF(card.X, card.Y, card.Width, Math.Max(12f, card.Height * 0.32f)),
+                            Color.FromArgb(lightBg ? 44 : 22, 255, 255, 255),
+                            Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical)) {
+                            DrawRoundedRect(g, null, sg, card.X + 1f, card.Y + 1f, card.Width - 2f, Math.Max(12f, card.Height * 0.30f), 9f);
+                        }
+                        using (Pen glowPen = new Pen(Color.FromArgb(85, accent.R, accent.G, accent.B), 3.4f))
+                            DrawRoundedRect(g, glowPen, null, card.X, card.Y, card.Width, card.Height, 10f);
+                    }
+                    using (Pen rimPen = new Pen(Color.FromArgb(rave ? 220 : 165, accent.R, accent.G, accent.B), 1.2f))
+                        DrawRoundedRect(g, rimPen, null, card.X, card.Y, card.Width, card.Height, 10f);
+
+                    float cy = card.Y + padY;
+                    float tx = card.X + padX;
+                    if (showHeaderDot) {
+                        if (rave) {
+                            using (SolidBrush dg = new SolidBrush(Color.FromArgb(85, accent.R, accent.G, accent.B)))
+                                g.FillEllipse(dg, tx - 2.5f, cy + 2.5f, 13f, 13f);
+                        }
+                        using (SolidBrush db = new SolidBrush(accent))
+                            g.FillEllipse(db, tx, cy + 5f, 8f, 8f);
+                        tx += 15f;
+                    }
+
+                    float badgeW = 0f;
+                    if (badge.Length > 0) {
+                        SizeF bs = g.MeasureString(badge, badgeFont);
+                        badgeW = bs.Width + 12f;
+                        float bx = card.Right - padX - badgeW;
+                        float by = cy + 2f;
+                        using (SolidBrush bbg = new SolidBrush(Color.FromArgb(lightBg ? 42 : 48, accent.R, accent.G, accent.B)))
+                        using (Pen bpen = new Pen(Color.FromArgb(175, accent.R, accent.G, accent.B), 1f))
+                            DrawRoundedRect(g, bpen, bbg, bx, by, badgeW, 15f, 7.5f);
+                        using (StringFormat bsf = new StringFormat()) {
+                            bsf.Alignment = StringAlignment.Center;
+                            bsf.LineAlignment = StringAlignment.Center;
+                            Color bTxt = lightBg ? Color.FromArgb(240, 22, 26, 36) : Color.FromArgb(250, 245, 250, 255);
+                            using (SolidBrush btb = new SolidBrush(bTxt))
+                                g.DrawString(badge, badgeFont, btb, new RectangleF(bx, by, badgeW, 15.5f), bsf);
+                        }
+                    }
+
+                    using (StringFormat tsf = new StringFormat()) {
+                        tsf.FormatFlags = StringFormatFlags.NoWrap;
+                        tsf.Trimming = StringTrimming.EllipsisCharacter;
+                        Color titleCol = lightBg ? Color.FromArgb(245, 18, 22, 32) : Color.FromArgb(250, 236, 248, 255);
+                        float availW = Math.Max(40f, card.Right - padX - tx - (badgeW > 0 ? badgeW + 6f : 0f));
+                        using (SolidBrush tb = new SolidBrush(titleCol))
+                            g.DrawString(title, titleFont, tb, new RectangleF(tx, cy + 1f, availW, headerH), tsf);
+                    }
+
+                    cy += headerH;
+                    if (lines.Count > 0) {
+                        using (Pen sep = new Pen(Color.FromArgb(lightBg ? 38 : 42, accent.R, accent.G, accent.B), 1f))
+                            g.DrawLine(sep, card.X + padX, cy, card.Right - padX, cy);
+                        cy += 4f;
+                        Color bodyCol = lightBg ? Color.FromArgb(225, 36, 42, 54) : Color.FromArgb(228, 204, 218, 236);
+                        using (StringFormat lsf = new StringFormat()) {
+                            lsf.FormatFlags = StringFormatFlags.NoWrap;
+                            lsf.Trimming = StringTrimming.EllipsisCharacter;
+                            for (int i = 0; i < lines.Count; i++) {
+                                HudLine ln = lines[i];
+                                float lx = card.X + padX;
+                                if (!ln.DotColor.IsEmpty) {
+                                    using (SolidBrush ldb = new SolidBrush(ln.DotColor))
+                                        g.FillEllipse(ldb, lx + 1f, cy + 5f, 6.5f, 6.5f);
+                                    lx += 13f;
+                                }
+                                float rightPad = ln.BarPct >= 0 ? 54f : 0f;
+                                float lw = Math.Max(40f, card.Right - padX - lx - rightPad);
+                                using (SolidBrush ltb = new SolidBrush(bodyCol))
+                                    g.DrawString(ln.Text, bodyFont, ltb, new RectangleF(lx, cy + 1f, lw, lineH), lsf);
+                                if (ln.BarPct >= 0) {
+                                    float barW = 46f, barH = 6f;
+                                    float bx = card.Right - padX - barW;
+                                    float by = cy + 6f;
+                                    Color barCol = ln.BarPct > 50 ? Color.FromArgb(255, 24, 255, 152)
+                                        : (ln.BarPct > 20 ? Color.FromArgb(255, 255, 210, 32) : Color.FromArgb(255, 255, 42, 78));
+                                    using (SolidBrush tr = new SolidBrush(Color.FromArgb(lightBg ? 45 : 90, 60, 68, 86)))
+                                        DrawRoundedRect(g, null, tr, bx, by, barW, barH, 3f);
+                                    float fw = Math.Max(2f, (float)(barW * Clamp(ln.BarPct, 0, 100) / 100.0));
+                                    using (SolidBrush fb = new SolidBrush(barCol))
+                                        DrawRoundedRect(g, null, fb, bx, by, fw, barH, 3f);
+                                }
+                                cy += lineH;
+                            }
+                        }
+                    }
+
+                    if (footer.Length > 0) {
+                        cy += 4f;
+                        Color hintCol = lightBg ? Color.FromArgb(165, 64, 74, 92) : Color.FromArgb(168, 128, 178, 206);
+                        using (StringFormat fsf = new StringFormat()) {
+                            fsf.FormatFlags = StringFormatFlags.NoWrap;
+                            fsf.Trimming = StringTrimming.EllipsisCharacter;
+                            using (SolidBrush fbr = new SolidBrush(hintCol))
+                                g.DrawString(footer, hintFont, fbr, new RectangleF(card.X + padX, cy + 1f, card.Width - padX * 2f, footerH), fsf);
+                        }
+                    }
+                }
+
+                // blit layered HUD bitmap at (x, y) without activating
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                IntPtr memDc = CreateCompatibleDC(screenDc);
+                IntPtr hBitmap = IntPtr.Zero;
+                IntPtr oldBitmap = IntPtr.Zero;
+                try {
+                    hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                    oldBitmap = SelectObject(memDc, hBitmap);
+                    SIZE size = new SIZE(bmp.Width, bmp.Height);
+                    POINT pointSource = new POINT(0, 0);
+                    POINT topPos = new POINT(x, y);
+                    BLENDFUNCTION blend = new BLENDFUNCTION();
+                    blend.BlendOp = 0;
+                    blend.BlendFlags = 0;
+                    blend.SourceConstantAlpha = 255;
+                    blend.AlphaFormat = 1;
+                    // blit layered alpha bitmap first so DWM never flashes an empty 1x1 frame at (0,0)
+                    UpdateLayeredWindow(h, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                    SetWindowPos(h, HWND_TOPMOST, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    shown = true;
+                    return true;
+                } finally {
+                    if (hBitmap != IntPtr.Zero) {
+                        SelectObject(memDc, oldBitmap);
+                        DeleteObject(hBitmap);
+                    }
+                    DeleteDC(memDc);
+                    ReleaseDC(IntPtr.Zero, screenDc);
                 }
             }
         }
-        if (reachable && hoverUsageAgent.Length > 0) {
-            foreach (UsageRow u in CurrentUsage()) {
-                if (u.Agent == hoverUsageAgent) {
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append("> " + u.Name + " Usage\n");
-                    if (u.FivePct >= 0) {
-                        sb.Append("  5-hour: " + u.FivePct + "% left" + (u.FiveReset.Length > 0 ? " (resets in " + u.FiveReset + ")" : "") + "\n");
-                    }
-                    if (u.WeekPct >= 0) {
-                        sb.Append("  Weekly: " + u.WeekPct + "% left" + (u.WeekReset.Length > 0 ? " (resets in " + u.WeekReset + ")" : "") + "\n");
-                    }
-                    if (u.Detail.Length > 0) sb.Append("  " + u.Detail + "\n");
-                    return sb.ToString() + "\n" + baseTip;
-                }
+
+        protected override void Dispose(bool disposing) {
+            if (disposing) {
+                try { titleFont.Dispose(); } catch { }
+                try { badgeFont.Dispose(); } catch { }
+                try { bodyFont.Dispose(); } catch { }
+                try { hintFont.Dispose(); } catch { }
             }
+            base.Dispose(disposing);
         }
-        DotHit h = (hoverIdx >= 0 && hoverIdx < hitBoxes.Count) ? hitBoxes[hoverIdx] : null;
-        if (reachable && h != null && h.Row.Id.Length > 0) {
-            return "> " + h.Row.Label + "  " + h.Row.Text +
-                "\nRight-click this dot to Open or Close\n\n" + baseTip;
+    }
+
+    static Color StateAccentColor(string col) {
+        if (col == "red") return Color.FromArgb(255, 255, 36, 72);
+        if (col == "yellow") return Color.FromArgb(255, 255, 206, 28);
+        if (col == "green") return Color.FromArgb(255, 28, 255, 168);
+        return Color.FromArgb(255, 0, 224, 255);
+    }
+
+    static string StateBadgeText(string col) {
+        if (col == "red") return "NEEDS YOU";
+        if (col == "yellow") return "WORKING";
+        if (col == "green") return "DONE";
+        return "IDLE";
+    }
+
+    void HideHud() {
+        lastHudKey = "";
+        if (hud != null && !hud.IsDisposed) hud.HideHud();
+    }
+
+    void UpdateHud(DotRow[] cur) {
+        if (!IsHandleCreated) return;
+        try {
+            if (hud == null || hud.IsDisposed) hud = new NeonHudForm();
+
+            double lum = (0.299 * tintColor.R + 0.587 * tintColor.G + 0.114 * tintColor.B) / 255.0;
+            bool lightBg = (bgAlpha >= 45 && lum > 0.62);
+            Rectangle pillBounds = Bounds;
+            Rectangle workArea = Screen.FromControl(this).WorkingArea;
+            int anchorX = pillBounds.Left + pillBounds.Width / 2;
+
+            string title = "Agent Lights";
+            string badge = reachable ? "LIVE" : "OFFLINE";
+            Color accent = reachable ? Color.FromArgb(255, 0, 224, 255) : Color.FromArgb(255, 255, 45, 75);
+            bool showDot = !reachable;
+            List<HudLine> lines = new List<HudLine>();
+            string footer = "";
+
+            if (!reachable) {
+                title = "Agent machine offline";
+                string safeTip = (tip ?? "connecting...").Replace("\r", "");
+                lines.Add(new HudLine(Color.Empty, safeTip.Split('\n')[0], -1));
+                footer = "Retrying every 2s  |  Right-click: menu";
+            } else if (hoverToggleId.Length > 0) {
+                foreach (ToggleRow tg in CurrentToggles()) {
+                    if (tg.Id == hoverToggleId) {
+                        for (int ti = 0; ti < toggleHits.Count; ti++) {
+                            if (toggleHits[ti].Row.Id == tg.Id) {
+                                anchorX = pillBounds.Left + toggleHits[ti].Rect.Left + toggleHits[ti].Rect.Width / 2;
+                                break;
+                            }
+                        }
+                        title = tg.Name ?? "";
+                        badge = tg.On ? "ON" : "OFF";
+                        accent = tg.On ? Color.FromArgb(255, 0, 232, 255) : Color.FromArgb(255, 148, 154, 174);
+                        showDot = true;
+                        string det = tg.Detail ?? "";
+                        if (det.Length > 0) lines.Add(new HudLine(Color.Empty, det, -1));
+                        footer = "Left-click: turn " + (tg.On ? "OFF" : "ON") + "  |  Right-click: menu";
+                        break;
+                    }
+                }
+            } else if (hoverUsageAgent.Length > 0) {
+                foreach (UsageRow u in CurrentUsage()) {
+                    if (u.Agent == hoverUsageAgent) {
+                        for (int ui = 0; ui < usageHits.Count; ui++) {
+                            if (usageHits[ui].Row.Agent == u.Agent) {
+                                anchorX = pillBounds.Left + usageHits[ui].Rect.Left + usageHits[ui].Rect.Width / 2;
+                                break;
+                            }
+                        }
+                        title = (u.Name ?? "") + " Usage";
+                        int minPct = (u.FivePct >= 0 && u.WeekPct >= 0) ? Math.Min(u.FivePct, u.WeekPct)
+                            : (u.FivePct >= 0 ? u.FivePct : u.WeekPct);
+                        badge = minPct >= 0 ? (minPct + "%") : "";
+                        accent = minPct <= 20 ? Color.FromArgb(255, 255, 42, 78)
+                            : (minPct <= 50 ? Color.FromArgb(255, 255, 206, 28) : Color.FromArgb(255, 28, 255, 168));
+                        showDot = true;
+                        if (u.FivePct >= 0) {
+                            string fr = u.FiveReset ?? "";
+                            lines.Add(new HudLine(Color.Empty, "5-hour: " + u.FivePct + "%" + (fr.Length > 0 ? "  (resets " + fr + ")" : ""), u.FivePct));
+                        }
+                        if (u.WeekPct >= 0) {
+                            string wr = u.WeekReset ?? "";
+                            lines.Add(new HudLine(Color.Empty, "Weekly: " + u.WeekPct + "%" + (wr.Length > 0 ? "  (resets " + wr + ")" : ""), u.WeekPct));
+                        }
+                        string ud = u.Detail ?? "";
+                        if (ud.Length > 0) lines.Add(new HudLine(Color.Empty, ud, -1));
+                        footer = "Right-click: hide/show battery gauges";
+                        break;
+                    }
+                }
+            } else if (hoverIdx >= 0 && hoverIdx < hitBoxes.Count && hitBoxes[hoverIdx].Row.Id.Length > 0) {
+                DotHit dh = hitBoxes[hoverIdx];
+                DotRow r = dh.Row;
+                string rText = r.Text ?? "";
+                anchorX = pillBounds.Left + dh.Rect.Left + dh.Rect.Width / 2;
+                title = (r.Label ?? "") + "  " + Short(rText);
+                badge = StateBadgeText(r.Color);
+                accent = StateAccentColor(r.Color);
+                showDot = true;
+                string detail = rText;
+                int sep = detail.IndexOf(" - ");
+                if (sep >= 0 && sep + 3 < detail.Length) detail = detail.Substring(sep + 3);
+                lines.Add(new HudLine(Color.Empty, detail, -1));
+                if (!r.Window) lines.Add(new HudLine(accent, "Detached tmux session (no open window)", -1));
+                footer = "Shift+Click: open  |  Mid-Click: close  |  Right-click: menu";
+            } else {
+                // Pill overview card
+                int liveCount = 0;
+                if (cur != null) {
+                    for (int i = 0; i < cur.Length; i++) {
+                        if (cur[i].Id.Length == 0) continue;
+                        liveCount++;
+                        if (lines.Count < 8) {
+                            lines.Add(new HudLine(StateAccentColor(cur[i].Color), (cur[i].Label ?? "") + "  " + (cur[i].Text ?? ""), -1));
+                        }
+                    }
+                }
+                if (liveCount > 8) lines.Add(new HudLine(Color.Empty, "+" + (liveCount - 8) + " more sessions...", -1));
+                if (lines.Count == 0) lines.Add(new HudLine(Color.Empty, "No active agent sessions", -1));
+                badge = liveCount + (liveCount == 1 ? " AGENT" : " AGENTS");
+                footer = "Click: terminal  |  Ctrl/Shift+Wheel: opacity/scale  |  Right-click: menu";
+            }
+
+            StringBuilder kb = new StringBuilder();
+            kb.Append(anchorX).Append('|').Append(pillBounds.Top).Append('|').Append(pillBounds.Bottom)
+              .Append('|').Append(raveMode ? '1' : '0').Append('|').Append(lightBg ? '1' : '0')
+              .Append('|').Append(title).Append('|').Append(badge).Append('|').Append(footer);
+            for (int i = 0; i < lines.Count; i++) {
+                kb.Append('\n').Append(lines[i].Text).Append('#').Append(lines[i].BarPct).Append('#').Append(lines[i].DotColor.ToArgb());
+            }
+            string hudKey = kb.ToString();
+            if (hudKey == lastHudKey) return;
+            if (hud.ShowCard(anchorX, pillBounds, workArea, title, badge, accent, showDot, lines, footer, lightBg, raveMode)) {
+                lastHudKey = hudKey;
+            }
+        } catch (Exception ex) {
+            Log("hud error: " + ex.Message);
+            HideHud();
         }
-        return baseTip + (reachable && rows != null
-            ? "\n\nRight-click: open / close / terminal opacity & scale\nCtrl+Wheel: terminal opacity   |   Shift+Wheel: terminal scale"
-            : "");
     }
 
     void UpdateVisuals(bool fromTimer) {
-        if (!IsHandleCreated) return;
+        if (IsDisposed || !IsHandleCreated) return;
+        // Fallback cursor-bounds guard so hover HUD can never stay stuck if WinForms drops OnMouseLeave
+        if (mouseInside && !dragging && !Bounds.Contains(Cursor.Position)) {
+            mouseInside = false;
+            hoverIdx = -1;
+            hoverUsageAgent = "";
+            hoverToggleId = "";
+            dirty = true;
+            HideHud();
+        }
         DotRow[] cur = Current();
-        bool animating = fromTimer && HasAnimated(cur);
-        if (animating) animTick = (animTick + 1) % 3600;
+        double nowSec = animClock.Elapsed.TotalSeconds;
         int seq = Interlocked.CompareExchange(ref pollSeq, 0, 0);
         bool dataChanged = (seq != renderedSeq);
+        if (dataChanged || !prevColorsReady) TrackTransitions(cur, nowSec);
+
+        // Zen auto-dim: softly fade to 58% when all agents are calm & unhovered; snap 100% on red, done burst, or hover
+        bool hasBurst = HasActiveDoneBurst(nowSec);
+        bool hasRedNow = false;
+        bool hasLowBatt = false;
+        if (reachable && cur != null) {
+            for (int ri = 0; ri < cur.Length; ri++) {
+                if (cur[ri].Color == "red" && !IsClosing(cur[ri].Id)) { hasRedNow = true; break; }
+            }
+            foreach (UsageRow u in CurrentUsage()) {
+                if ((u.FivePct >= 0 && u.FivePct <= 15) || (u.WeekPct >= 0 && u.WeekPct <= 15)) { hasLowBatt = true; break; }
+            }
+        }
+        bool zenAwake = !zenAutoDim || !reachable || mouseInside || dragging || hasRedNow || hasBurst || hasLowBatt;
+        double zenTarget = zenAwake ? 1.0 : 0.58;
+        bool zenMoving = false;
+        if (Math.Abs(zenFactor - zenTarget) > 0.005) {
+            if (zenTarget > zenFactor) zenFactor = Math.Min(zenTarget, zenFactor + 0.28);
+            else zenFactor = Math.Max(zenTarget, zenFactor - 0.045);
+            zenMoving = true;
+        } else {
+            zenFactor = zenTarget;
+        }
+
+        bool animating = (fromTimer && HasAnimated(cur)) || zenMoving;
+        if (animating) animTick = (animTick + 1) % 3600;
+        // adaptive frame rate: fast for flashing red / orbiting yellow / done burst / zen fade, calm for green-only aurora, slow when static
+        int wantMs = 200;
+        if (zenMoving || hasBurst) {
+            wantMs = 65;
+        } else if (reachable) {
+            bool hasFast = hasRedNow, hasCalm = false;
+            if (!hasFast && cur != null) {
+                for (int ai = 0; ai < cur.Length; ai++) {
+                    string col = cur[ai].Color;
+                    if (col == "red" || (raveMode && col == "yellow")) { hasFast = true; break; }
+                    if (raveMode && col == "green") hasCalm = true;
+                }
+            }
+            if (!hasFast && !hasCalm && raveMode && hasLowBatt) hasCalm = true;
+            wantMs = hasFast ? 65 : (hasCalm ? 110 : 200);
+        }
+        if (uiTimer.Interval != wantMs) uiTimer.Interval = wantMs;
+
         int w = WidthFor(cur);
         int h = PillH;
         bool sizeChanged = (w != Width || h != Height);
@@ -1097,10 +1558,10 @@ public class AgentLightsPill : Form {
             dirty = false;
             RenderLayered(cur);
         }
-        string newTip = BuildTooltip();
-        if (newTip != lastTipText) {
-            lastTipText = newTip;
-            tt.SetToolTip(this, newTip);
+        if (mouseInside && !dragging) {
+            UpdateHud(cur);
+        } else {
+            HideHud();
         }
     }
 
@@ -1192,16 +1653,61 @@ public class AgentLightsPill : Form {
         return Color.FromArgb(Clamp(alpha, 0, 255), r, g, bl);
     }
 
-    static void DrawNeonGlow(Graphics g, float x, float y, float d, float pad, Color glowColor, int centerAlpha) {
-        if (centerAlpha <= 0) return;
-        using (GraphicsPath gp = new GraphicsPath()) {
-            gp.AddEllipse(x - pad, y - pad, d + pad * 2f, d + pad * 2f);
-            using (PathGradientBrush pgb = new PathGradientBrush(gp)) {
-                pgb.CenterColor = Color.FromArgb(Clamp(centerAlpha, 0, 255), glowColor.R, glowColor.G, glowColor.B);
-                pgb.SurroundColors = new Color[] { Color.FromArgb(0, glowColor.R, glowColor.G, glowColor.B) };
-                g.FillPath(pgb, gp);
+    Bitmap EnsureGlowSprite() {
+        if (glowSprite != null) return glowSprite;
+        const int sz = 64;
+        Bitmap bmp = new Bitmap(sz, sz, PixelFormat.Format32bppArgb);
+        using (Graphics gg = Graphics.FromImage(bmp)) {
+            gg.Clear(Color.Transparent);
+            gg.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath gp = new GraphicsPath()) {
+                gp.AddEllipse(1f, 1f, sz - 2f, sz - 2f);
+                using (PathGradientBrush pgb = new PathGradientBrush(gp)) {
+                    ColorBlend cb = new ColorBlend(3);
+                    cb.Positions = new float[] { 0f, 0.52f, 1f };
+                    cb.Colors = new Color[] {
+                        Color.FromArgb(0, 255, 255, 255),
+                        Color.FromArgb(133, 255, 255, 255),
+                        Color.FromArgb(255, 255, 255, 255)
+                    };
+                    pgb.InterpolationColors = cb;
+                    gg.FillPath(pgb, gp);
+                }
             }
         }
+        glowSprite = bmp;
+        return glowSprite;
+    }
+
+    void DrawNeonGlow(Graphics g, float x, float y, float d, float pad, Color glowColor, int centerAlpha) {
+        if (centerAlpha <= 0) return;
+        Bitmap sp = EnsureGlowSprite();
+        float rx = x - pad;
+        float ry = y - pad;
+        float rd = d + pad * 2f;
+        if (rd <= 1f) return;
+        ColorMatrix cm = new ColorMatrix(new float[][] {
+            new float[] { glowColor.R / 255f, 0f, 0f, 0f, 0f },
+            new float[] { 0f, glowColor.G / 255f, 0f, 0f, 0f },
+            new float[] { 0f, 0f, glowColor.B / 255f, 0f, 0f },
+            new float[] { 0f, 0f, 0f, Clamp(centerAlpha, 0, 255) / 255f, 0f },
+            new float[] { 0f, 0f, 0f, 0f, 1f }
+        });
+        using (ImageAttributes ia = new ImageAttributes()) {
+            ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+            InterpolationMode prevMode = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.DrawImage(sp,
+                new PointF[] { new PointF(rx, ry), new PointF(rx + rd, ry), new PointF(rx, ry + rd) },
+                new RectangleF(0f, 0f, sp.Width, sp.Height),
+                GraphicsUnit.Pixel, ia);
+            g.InterpolationMode = prevMode;
+        }
+    }
+
+    void DrawNeonBloom(Graphics g, float x, float y, float d, float outerPad, Color outerCol, int outerA, float innerPad, Color innerCol, int innerA) {
+        if (outerA > 0) DrawNeonGlow(g, x, y, d, outerPad, outerCol, outerA);
+        if (innerA > 0) DrawNeonGlow(g, x, y, d, innerPad, innerCol, innerA);
     }
 
     static void DrawRoundedRect(Graphics g, Pen pen, Brush brush, float x, float y, float w, float h, float r) {
@@ -1309,11 +1815,19 @@ public class AgentLightsPill : Form {
     }
 
     void RenderLayered(DotRow[] cur) {
-        if (!IsHandleCreated || Width <= 0 || Height <= 0) return;
+        if (IsDisposed || !IsHandleCreated || Width <= 0 || Height <= 0) return;
         SyncFont();
         int dot = DotPx, gap = DotGapPx, ggap = GroupGapPx, pad = PadPx;
-        double redWave = 0.5 + 0.5 * Math.Sin(animTick * 0.65);     // energetic rave pulse on NEEDS YOU / ERROR
-        double yellowWave = 0.5 + 0.5 * Math.Sin(animTick * 0.28);  // smooth neon breath on working
+        double t = animClock.Elapsed.TotalSeconds % 36000.0;
+        double redFlash = Clamp01(0.5 + 1.8 * Math.Sin(t * Math.PI * 3.6)); // ~1.8 Hz high-contrast constant neon flash
+        double redRingT = (t * 1.8) - Math.Floor(t * 1.8);                  // expanding sonar ring synced to flash
+        double redWave = 0.5 + 0.5 * Math.Sin(t * Math.PI * 2.6);           // smooth pulse for critical battery gauge
+        bool hasRed = false;
+        if (reachable && cur != null) {
+            for (int ri = 0; ri < cur.Length; ri++) {
+                if (cur[ri].Color == "red" && !IsClosing(cur[ri].Id)) { hasRed = true; break; }
+            }
+        }
 
         using (Bitmap bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb)) {
             using (Graphics g = Graphics.FromImage(bmp)) {
@@ -1327,11 +1841,29 @@ public class AgentLightsPill : Form {
                 bool lightBg = (bgAlpha >= 45 && lum > 0.62);
                 int shadowA = bgAlpha < 65 ? (int)Math.Round((65 - bgAlpha) * 2.6) : 0;
 
-                int inset = raveMode ? 3 : 1;
+                int inset = raveMode ? 4 : 1;
                 Rectangle pillRect = new Rectangle(inset, inset, Math.Max(8, Width - inset * 2 - 1), Math.Max(8, Height - inset * 2 - 1));
                 using (GraphicsPath gp = Pill(pillRect)) {
                     using (SolidBrush bg = new SolidBrush(Color.FromArgb(fillA, tintColor.R, tintColor.G, tintColor.B)))
                         g.FillPath(bg, gp);
+
+                    // subtle acrylic top-edge glass sheen in Rave Neon
+                    if (raveMode && bgAlpha >= 15 && pillRect.Height >= 14) {
+                        GraphicsState gs = g.Save();
+                        g.SetClip(gp);
+                        int sheenH = Math.Max(4, (int)Math.Round(pillRect.Height * 0.44));
+                        Rectangle sheenRect = new Rectangle(pillRect.X, pillRect.Y, pillRect.Width, sheenH);
+                        using (LinearGradientBrush sg = new LinearGradientBrush(sheenRect,
+                            Color.FromArgb(lightBg ? 48 : 30, 255, 255, 255),
+                            Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical)) {
+                            g.FillRectangle(sg, sheenRect);
+                        }
+                        using (Pen topSpec = new Pen(Color.FromArgb(lightBg ? 75 : 44, 255, 255, 255), 1f)) {
+                            g.DrawLine(topSpec, pillRect.X + pillRect.Height / 2f, pillRect.Y + 1f,
+                                pillRect.Right - pillRect.Height / 2f, pillRect.Y + 1f);
+                        }
+                        g.Restore(gs);
+                    }
 
                     if (!reachable) {
                         if (raveMode) {
@@ -1341,7 +1873,14 @@ public class AgentLightsPill : Form {
                             g.DrawPath(edge, gp);
                     } else if (showBorder && bgAlpha > 0) {
                         int edgeA = Math.Min(215, 55 + (int)Math.Round(bgAlpha * 1.55));
-                        if (raveMode && !lightBg) {
+                        if (raveMode && hasRed) {
+                            // flashing neon crimson-scarlet alert rim synced to redFlash (works on dark and light tints)
+                            float rimSf = Math.Max(0.8f, pillScale / 100f);
+                            using (Pen outerPen = new Pen(Color.FromArgb(Clamp((int)(45 + 165 * redFlash), 0, 255), 255, 16, 48), 4.2f * rimSf))
+                                g.DrawPath(outerPen, gp);
+                            using (Pen innerPen = new Pen(LerpColor(Color.FromArgb(135, 14, 38), Color.FromArgb(255, 68, 98), redFlash, Clamp((int)(120 + 135 * redFlash), 0, 255)), 1.8f * rimSf))
+                                g.DrawPath(innerPen, gp);
+                        } else if (raveMode && !lightBg) {
                             // synthwave cyan -> violet -> hot magenta neon rim
                             using (LinearGradientBrush outerBr = new LinearGradientBrush(pillRect,
                                 Color.FromArgb(edgeA / 3, 0, 235, 255), Color.FromArgb(edgeA / 3, 255, 42, 138), LinearGradientMode.Horizontal)) {
@@ -1415,39 +1954,90 @@ public class AgentLightsPill : Form {
                         bool closing = IsClosing(row.Id);
                         int alpha = closing ? 85 : 255;
                         string l = row.Color;
+                        float sf = Math.Max(0.8f, pillScale / 100f);
+                        double yPhase = t * Math.PI * 1.8 + idx * 0.95;
+                        double yWave = 0.5 + 0.5 * Math.Sin(yPhase);
+                        double gPhase = t * Math.PI * 0.95 + idx * 1.15;
+                        double gWave = 0.5 + 0.5 * Math.Sin(gPhase);
                         Color c = Color.Empty, glow = Color.Empty, hot = Color.Empty;
                         int glowA = 0;
 
                         if (raveMode) {
                             // Vivid rave/neon LEDs that preserve unmistakable green/yellow/red notification meanings
-                            if (l == "green") {
-                                c = Color.FromArgb(alpha, 16, 255, 132);        // laser acid-mint green
-                                glow = Color.FromArgb(0, 255, 128);
-                                hot = Color.FromArgb(closing ? 60 : 210, 200, 255, 228);
-                                glowA = closing ? 40 : 145;
+                            if (l == "red") {
+                                c = LerpColor(Color.FromArgb(84, 6, 20), Color.FromArgb(255, 22, 54), redFlash, alpha);
+                                glow = Color.FromArgb(255, 14, 48);
+                                glowA = closing ? 35 : (int)(20 + 225 * redFlash);
+                                hot = Color.FromArgb(255, 92, 115);
                             } else if (l == "yellow") {
-                                c = LerpColor(Color.FromArgb(255, 184, 0), Color.FromArgb(255, 242, 48), yellowWave, alpha); // hyper solar gold
-                                glow = Color.FromArgb(255, 196, 0);
-                                hot = Color.FromArgb(closing ? 60 : (int)(175 + 55 * yellowWave), 255, 252, 200);
-                                glowA = closing ? 40 : (int)(120 + 60 * yellowWave);
-                            } else if (l == "red") {
-                                c = LerpColor(Color.FromArgb(190, 8, 52), Color.FromArgb(255, 24, 88), redWave, alpha);       // blazing magenta-crimson laser
-                                glow = Color.FromArgb(255, 16, 92);
-                                hot = Color.FromArgb(closing ? 60 : (int)(140 + 100 * redWave), 255, 190, 215);
-                                glowA = closing ? 40 : (int)(110 + 115 * redWave);
+                                c = LerpColor(Color.FromArgb(255, 154, 0), Color.FromArgb(255, 248, 72), yWave, alpha);
+                                glow = Color.FromArgb(255, 178, 0);
+                                glowA = closing ? 35 : (int)(110 + 95 * yWave);
+                                hot = Color.FromArgb(255, 242, 95);
+                            } else if (l == "green") {
+                                c = LerpColor(Color.FromArgb(0, 224, 112), Color.FromArgb(56, 255, 204), gWave, alpha);
+                                glow = LerpColor(Color.FromArgb(0, 242, 124), Color.FromArgb(0, 255, 218), gWave, 255);
+                                glowA = closing ? 35 : (int)(85 + 130 * gWave);
+                                hot = Color.FromArgb(120, 255, 222);
                             }
                         } else {
-                            if (l == "green") c = Color.FromArgb(alpha, 60, 220, 95);
-                            else if (l == "yellow") c = Color.FromArgb(alpha, 250, 200, 40);
-                            else if (l == "red") c = redWave > 0.5 ? Color.FromArgb(alpha, 245, 62, 52) : Color.FromArgb(alpha, 130, 34, 28);
+                            if (l == "green") c = Color.FromArgb(alpha, 56, 224, 98);
+                            else if (l == "yellow") c = Color.FromArgb(alpha, 250, 202, 42);
+                            else if (l == "red") c = redFlash > 0.5 ? Color.FromArgb(alpha, 255, 42, 42) : Color.FromArgb(alpha, 88, 16, 18);
                         }
 
                         if (raveMode && !c.IsEmpty && glowA > 0) {
-                            DrawNeonGlow(g, x, y, dot, Sc(5), glow, glowA);
+                            if (l == "red") {
+                                DrawNeonBloom(g, x, y, dot, Sc(10), glow, glowA, Sc(4), hot, closing ? 25 : (int)(18 + 235 * redFlash));
+                            } else if (l == "yellow") {
+                                DrawNeonBloom(g, x, y, dot, Sc(8), glow, glowA, Sc(4), hot, closing ? 25 : (int)(135 + 95 * yWave));
+                            } else if (l == "green") {
+                                DrawNeonBloom(g, x, y, dot, Sc(9), glow, glowA, Sc(4), hot, closing ? 25 : (int)(95 + 140 * gWave));
+                            } else {
+                                DrawNeonGlow(g, x, y, dot, Sc(5), glow, glowA);
+                            }
                         }
                         if (shadowA > 0 && !raveMode) {
                             using (Pen sh = new Pen(Color.FromArgb(shadowA, 0, 0, 0), 2.2f))
                                 g.DrawEllipse(sh, x, y, dot, dot);
+                        }
+                        if (raveMode && l == "red" && !closing) {
+                            int minEdge = Math.Min(Math.Min(x, y), Math.Min(Width - (x + dot), Height - (y + dot)));
+                            float maxExp = Math.Max(0f, Math.Min((float)Sc(13), (float)(minEdge * 2 - 2)));
+                            float exp = (float)(redRingT * maxExp);
+                            int ra = Clamp((int)(220 * (1.0 - redRingT) * (1.0 - redRingT)), 0, 255);
+                            if (ra > 0 && maxExp > 0f) {
+                                using (Pen rp = new Pen(Color.FromArgb(ra, 255, 72, 104), 1.6f * sf))
+                                    g.DrawEllipse(rp, x - exp * 0.5f, y - exp * 0.5f, dot + exp, dot + exp);
+                            }
+                        }
+                        // Yellow -> Green completion celebration burst (1.35s emerald-mint ring + 4 radial sparkles)
+                        double bStart;
+                        if (raveMode && l == "green" && !closing && row.Id.Length > 0 && doneBurstStart.TryGetValue(row.Id, out bStart)) {
+                            double bElapsed = animClock.Elapsed.TotalSeconds - bStart;
+                            if (bElapsed >= 0.0 && bElapsed < 1.35) {
+                                double bt = bElapsed / 1.35;
+                                double fade = (1.0 - bt) * (1.0 - bt);
+                                int minEdgeB = Math.Min(Math.Min(x, y), Math.Min(Width - (x + dot), Height - (y + dot)));
+                                float maxExpB = Math.Max(0f, Math.Min((float)Sc(15), (float)(minEdgeB * 2 - 2)));
+                                float expB = (float)(bt * maxExpB);
+                                int ba = Clamp((int)(235 * fade), 0, 255);
+                                if (ba > 0 && maxExpB > 0f) {
+                                    using (Pen bp = new Pen(Color.FromArgb(ba, 96, 255, 218), 1.8f * sf))
+                                        g.DrawEllipse(bp, x - expB * 0.5f, y - expB * 0.5f, dot + expB, dot + expB);
+                                    float cx = x + dot * 0.5f, cy = y + dot * 0.5f;
+                                    float rad = dot * 0.5f + expB * 0.55f;
+                                    float spSz = Math.Max(1.8f, 2.4f * sf * (float)(1.0 - bt * 0.45));
+                                    using (SolidBrush spBr = new SolidBrush(Color.FromArgb(ba, 225, 255, 245))) {
+                                        for (int si = 0; si < 4; si++) {
+                                            double ang = (Math.PI * 0.25) + si * (Math.PI * 0.5) + bt * 0.4;
+                                            float sx = cx + (float)(Math.Cos(ang) * rad);
+                                            float sy = cy + (float)(Math.Sin(ang) * rad);
+                                            g.FillEllipse(spBr, sx - spSz * 0.5f, sy - spSz * 0.5f, spSz, spSz);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (c.IsEmpty) {
                             Color ringCol = lightBg
@@ -1460,11 +2050,62 @@ public class AgentLightsPill : Form {
                                 g.DrawEllipse(ring, x + 1, y + 1, dot - 2, dot - 2);
                         } else {
                             using (SolidBrush b = new SolidBrush(c)) g.FillEllipse(b, x, y, dot, dot);
-                            if (raveMode && !hot.IsEmpty) {
+                            if (raveMode && l == "red") {
+                                int hotA = closing ? 0 : Clamp((int)(245 * redFlash), 0, 255);
+                                int rimA = closing ? 0 : Clamp((int)(225 * redFlash), 0, 255);
+                                if (hotA > 4) {
+                                    float hd = dot * 0.56f;
+                                    using (SolidBrush hb = new SolidBrush(Color.FromArgb(hotA, 255, 240, 244)))
+                                        g.FillEllipse(hb, x + dot * 0.22f, y + dot * 0.20f, hd, hd);
+                                }
+                                if (rimA > 4) {
+                                    using (Pen rim = new Pen(Color.FromArgb(rimA, 255, 170, 185), 1.25f * sf))
+                                        g.DrawEllipse(rim, x, y, dot, dot);
+                                }
+                            } else if (raveMode && l == "yellow") {
+                                float hd = dot * 0.46f;
+                                using (SolidBrush hb = new SolidBrush(Color.FromArgb(closing ? 55 : (int)(170 + 75 * yWave), 255, 255, 224)))
+                                    g.FillEllipse(hb, x + dot * 0.20f, y + dot * 0.16f, hd, hd);
+                                if (!closing) {
+                                    float opad = 2.2f * sf;
+                                    float ox = x - opad, oy = y - opad, od = dot + opad * 2f;
+                                    float startAng = (float)((t * 250.0 + idx * 85.0) % 360.0);
+                                    float sweepAng = 115f;
+                                    using (Pen goldArc = new Pen(Color.FromArgb(125, 255, 212, 24), 2.8f * sf)) {
+                                        goldArc.StartCap = LineCap.Round;
+                                        goldArc.EndCap = LineCap.Round;
+                                        g.DrawArc(goldArc, ox, oy, od, od, startAng, sweepAng);
+                                    }
+                                    using (Pen whiteArc = new Pen(Color.FromArgb(242, 255, 252, 205), 1.4f * sf)) {
+                                        whiteArc.StartCap = LineCap.Round;
+                                        whiteArc.EndCap = LineCap.Round;
+                                        g.DrawArc(whiteArc, ox, oy, od, od, startAng, sweepAng);
+                                    }
+                                    double headRad = (startAng + sweepAng) * Math.PI / 180.0;
+                                    float hx = (x + dot * 0.5f) + (float)(Math.Cos(headRad) * (od * 0.5f));
+                                    float hy = (y + dot * 0.5f) + (float)(Math.Sin(headRad) * (od * 0.5f));
+                                    float spD = 2.6f * sf;
+                                    using (SolidBrush spark = new SolidBrush(Color.FromArgb(255, 255, 255, 240)))
+                                        g.FillEllipse(spark, hx - spD * 0.5f, hy - spD * 0.5f, spD, spD);
+                                }
+                            } else if (raveMode && l == "green") {
+                                if (!closing) {
+                                    using (Pen rim = new Pen(Color.FromArgb(Clamp((int)(110 + 130 * gWave), 0, 255), 195, 255, 240), 1.2f * sf))
+                                        g.DrawEllipse(rim, x + 0.4f, y + 0.4f, dot - 0.8f, dot - 0.8f);
+                                }
+                                float hd = dot * 0.46f;
+                                float shift = (float)(0.65 * sf * Math.Sin(gPhase));
+                                using (SolidBrush hb = new SolidBrush(Color.FromArgb(closing ? 55 : Clamp((int)(155 + 95 * gWave), 0, 255), 225, 255, 244)))
+                                    g.FillEllipse(hb, x + dot * 0.20f + shift, y + dot * 0.15f, hd, hd);
+                            } else if (raveMode && !hot.IsEmpty) {
                                 float hd = dot * 0.42f;
                                 using (SolidBrush hb = new SolidBrush(hot))
                                     g.FillEllipse(hb, x + dot * 0.22f, y + dot * 0.16f, hd, hd);
                             }
+                        }
+                        if (!raveMode && l == "red" && !closing && row.Window && redFlash > 0.5) {
+                            using (Pen rim = new Pen(Color.FromArgb(220, 255, 188, 188), 1.2f))
+                                g.DrawEllipse(rim, x, y, dot, dot);
                         }
                         if (idx == hoverIdx && row.Id.Length > 0) {
                             Color hi = lightBg ? Color.FromArgb(200, 30, 35, 45) : Color.FromArgb(230, 255, 255, 255);
@@ -1571,7 +2212,7 @@ public class AgentLightsPill : Form {
             BLENDFUNCTION blend = new BLENDFUNCTION();
             blend.BlendOp = 0;       // AC_SRC_OVER
             blend.BlendFlags = 0;
-            blend.SourceConstantAlpha = (byte)Clamp((int)Math.Round(overallAlpha * 2.55), 1, 255);
+            blend.SourceConstantAlpha = (byte)Clamp((int)Math.Round(overallAlpha * zenFactor * 2.55), 1, 255);
             blend.AlphaFormat = 1;   // AC_SRC_ALPHA
             UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
         } finally {
@@ -1594,14 +2235,34 @@ public class AgentLightsPill : Form {
     }
 
     // ---------- mouse ----------
+    protected override void OnMouseEnter(EventArgs e) {
+        base.OnMouseEnter(e);
+        if (!mouseInside) {
+            mouseInside = true;
+            dirty = true;
+            UpdateVisuals(false);
+        }
+    }
     protected override void OnMouseDown(MouseEventArgs e) {
+        HideHud();
+        if (e.Button == MouseButtons.Middle) {
+            DotHit mh = HitAt(e.Location);
+            if (reachable && mh != null && mh.Row.Id.Length > 0 && !IsClosing(mh.Row.Id)) {
+                CloseSessions(new DotRow[] { mh.Row });
+            }
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         mouseDown = true; dragging = false; downAt = Cursor.Position; formAt = Location;
     }
     protected override void OnMouseMove(MouseEventArgs e) {
+        if (!mouseInside) { mouseInside = true; dirty = true; }
         if (mouseDown) {
             Point c = Cursor.Position;
-            if (!dragging && (Math.Abs(c.X - downAt.X) > 4 || Math.Abs(c.Y - downAt.Y) > 4)) dragging = true;
+            if (!dragging && (Math.Abs(c.X - downAt.X) > 4 || Math.Abs(c.Y - downAt.Y) > 4)) {
+                dragging = true;
+                HideHud();
+            }
             if (dragging) Location = new Point(formAt.X + c.X - downAt.X, formAt.Y + c.Y - downAt.Y);
             return;
         }
@@ -1611,8 +2272,8 @@ public class AgentLightsPill : Form {
         string newUsageAgent = uh != null ? uh.Row.Agent : "";
         ToggleHit th = (newIdx == -1 && newUsageAgent.Length == 0) ? ToggleHitAt(e.Location) : null;
         string newToggleId = th != null ? th.Row.Id : "";
-        Cursor = newToggleId.Length > 0 ? Cursors.Hand : Cursors.Default;
-        if (newIdx != hoverIdx || newUsageAgent != hoverUsageAgent || newToggleId != hoverToggleId) {
+        Cursor = (newToggleId.Length > 0 || newIdx >= 0) ? Cursors.Hand : Cursors.Default;
+        if (newIdx != hoverIdx || newUsageAgent != hoverUsageAgent || newToggleId != hoverToggleId || dirty) {
             hoverIdx = newIdx;
             hoverUsageAgent = newUsageAgent;
             hoverToggleId = newToggleId;
@@ -1623,7 +2284,9 @@ public class AgentLightsPill : Form {
     protected override void OnMouseLeave(EventArgs e) {
         base.OnMouseLeave(e);
         Cursor = Cursors.Default;
-        if (hoverIdx != -1 || hoverUsageAgent.Length > 0 || hoverToggleId.Length > 0) {
+        mouseInside = false;
+        HideHud();
+        if (hoverIdx != -1 || hoverUsageAgent.Length > 0 || hoverToggleId.Length > 0 || zenAutoDim) {
             hoverIdx = -1;
             hoverUsageAgent = "";
             hoverToggleId = "";
@@ -1638,8 +2301,18 @@ public class AgentLightsPill : Form {
             SavePos();
         } else {
             ToggleHit th = ToggleHitAt(e.Location);
-            if (reachable && th != null) TriggerToggle(th.Row, "toggle");
-            else Toggle();
+            if (reachable && th != null) {
+                TriggerToggle(th.Row, "toggle");
+                return;
+            }
+            if ((Control.ModifierKeys & Keys.Shift) != 0) {
+                DotHit dh = HitAt(e.Location);
+                if (reachable && dh != null && dh.Row.Id.Length > 0) {
+                    OpenSession(dh.Row.Id, dh.Row.Label + " " + Short(dh.Row.Text));
+                    return;
+                }
+            }
+            Toggle();
         }
     }
     protected override void OnMouseWheel(MouseEventArgs e) {
@@ -1895,6 +2568,16 @@ public class AgentLightsPill : Form {
         });
         tgl.Checked = showToggles;
         root.MenuItems.Add(tgl);
+
+        MenuItem zen = new MenuItem("Zen auto-dim when calm", delegate {
+            zenAutoDim = !zenAutoDim;
+            if (!zenAutoDim) zenFactor = 1.0;
+            SaveAppearance();
+            dirty = true;
+            UpdateVisuals(false);
+        });
+        zen.Checked = zenAutoDim;
+        root.MenuItems.Add(zen);
 
         root.MenuItems.Add(new MenuItem("-"));
         root.MenuItems.Add(new MenuItem("Reset all appearance", delegate { ResetAllAppearance(); }));
