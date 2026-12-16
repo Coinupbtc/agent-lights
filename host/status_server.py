@@ -989,6 +989,8 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
             level = _opt_int(st.get("level"), -1, -1, 100)
             step = _opt_int(st.get("step"), 0, 0, 50)
             standard = _opt_int(st.get("standard"), -1, -1, 100)
+            max_lv = _opt_int(st.get("max"), -1, -1, 100)
+            min_lv = _opt_int(st.get("min"), -1, -1, 100)
             entry = {
                 "id": sp["id"],
                 "label": sp["label"],
@@ -1003,6 +1005,10 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
                 entry["step"] = step
             if standard >= 0:
                 entry["standard"] = standard
+            if max_lv > 0:
+                entry["max"] = max_lv
+            if min_lv >= 0:
+                entry["min"] = min_lv
             entries.append(entry)
             rows.append("\t".join(_clean(x) for x in [
                 sp["id"],
@@ -1014,6 +1020,8 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
                 str(level) if level >= 0 else "",
                 str(step) if step > 0 else "",
                 str(standard) if standard >= 0 else "",
+                str(max_lv) if max_lv > 0 else "",
+                str(min_lv) if min_lv >= 0 else "",
             ]))
         with _toggle_lock:
             _toggle_cache["ts"] = time.time()
@@ -1041,6 +1049,8 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
     level = _opt_int(res.get("level"), -1, -1, 100)
     step = _opt_int(res.get("step"), 0, 0, 50)
     standard = _opt_int(res.get("standard"), -1, -1, 100)
+    max_lv = _opt_int(res.get("max"), -1, -1, 100)
+    min_lv = _opt_int(res.get("min"), -1, -1, 100)
     print(f"toggle {tid} ({action}) -> on={res.get('on')} ready={res.get('ready')} level={level}", file=sys.stderr, flush=True)
     out = {
         "ok": True,
@@ -1057,6 +1067,10 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
         out["step"] = step
     if standard >= 0:
         out["standard"] = standard
+    if max_lv > 0:
+        out["max"] = max_lv
+    if min_lv >= 0:
+        out["min"] = min_lv
     return 200, out
 
 

@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.16"
+$PillVersion = "2026.12.16b"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -92,7 +92,7 @@ public class UsageHit {
 public class ToggleRow {
     public string Id = "", Label = "", Name = "", Detail = "";
     public bool On = false, Ready = false;
-    public int Level = -1, Step = 0, Standard = -1;
+    public int Level = -1, Step = 0, Standard = -1, Max = 100, Min = 0;
 }
 
 public class ToggleHit {
@@ -875,7 +875,7 @@ public class AgentLightsPill : Form {
         return w;
     }
     static ToggleRow[] ParseToggles(string s) {
-        // id TAB label TAB name TAB on(1/0) TAB ready(1/0) TAB detail [TAB level TAB step TAB standard]
+        // id TAB label TAB name TAB on(1/0) TAB ready(1/0) TAB detail [TAB level TAB step TAB standard [TAB max TAB min]]
         List<ToggleRow> l = new List<ToggleRow>();
         foreach (string line in s.Split('\n')) {
             if (line.Length == 0) continue;
@@ -888,6 +888,8 @@ public class AgentLightsPill : Form {
             if (f.Length >= 7 && f[6].Length > 0 && int.TryParse(f[6], out v)) tg.Level = Clamp(v, 0, 100);
             if (f.Length >= 8 && f[7].Length > 0 && int.TryParse(f[7], out v)) tg.Step = Clamp(v, 0, 50);
             if (f.Length >= 9 && f[8].Length > 0 && int.TryParse(f[8], out v)) tg.Standard = Clamp(v, 0, 100);
+            if (f.Length >= 10 && f[9].Length > 0 && int.TryParse(f[9], out v)) tg.Max = Clamp(v, 10, 100);
+            if (f.Length >= 11 && f[10].Length > 0 && int.TryParse(f[10], out v)) tg.Min = Clamp(v, 0, tg.Max);
             l.Add(tg);
         }
         return l.ToArray();
@@ -1527,9 +1529,10 @@ public class AgentLightsPill : Form {
                         accent = ToggleAccentColor(tg, lightBg);
                         showDot = true;
                         if (hasLvl) {
-                            string lvlNote = "Offload level: " + tg.Level + "%" +
-                                (tg.Standard >= 0 ? ("  (standard: " + tg.Standard + "%)") : "");
-                            lines.Add(new HudLine(Color.Empty, lvlNote, tg.Level));
+                            string lvlNote = tg.On
+                                ? ("Offload level: " + tg.Level + "%" + (tg.Standard >= 0 ? ("  (standard: " + tg.Standard + "%)") : ""))
+                                : ("Offload level: OFF" + (tg.Standard >= 0 ? ("  (standard: " + tg.Standard + "%)") : ""));
+                            lines.Add(new HudLine(Color.Empty, lvlNote, tg.On ? tg.Level : -1));
                         }
                         string det = tg.Detail ?? "";
                         if (det.Length > 0) lines.Add(new HudLine(Color.Empty, det, -1));
@@ -1720,10 +1723,11 @@ public class AgentLightsPill : Form {
         if (!tg.Ready) return Color.FromArgb(255, 255, 198, 36);
         if (!raveMode) return Color.FromArgb(255, 60, 220, 95);
         if (tg.Step > 0 && tg.Level >= 0) {
-            if (tg.Level >= 95) return Color.FromArgb(255, 192, 92, 255);  // Max Local: blazing neon violet
-            if (tg.Level >= 75) return Color.FromArgb(255, 24, 255, 198);  // Heavy Saver: electric mint-cyan
-            if (tg.Level >= 55) return Color.FromArgb(255, 0, 238, 255);   // Standard: signature neon cyan
-            return Color.FromArgb(255, 76, 192, 255);                      // Light: cool sky blue
+            int top = Math.Max(10, tg.Max);
+            if (tg.Level >= top) return Color.FromArgb(255, 192, 92, 255);  // Max Saver: blazing neon violet
+            if (tg.Level >= 70) return Color.FromArgb(255, 24, 255, 198);   // Saver / Heavy Saver: electric mint-cyan
+            if (tg.Level >= 50) return Color.FromArgb(255, 0, 238, 255);    // Balanced / Standard: signature neon cyan
+            return Color.FromArgb(255, 76, 192, 255);                       // Minimal / Light: cool sky blue
         }
         return Color.FromArgb(255, 0, 238, 255);
     }
@@ -1771,14 +1775,14 @@ public class AgentLightsPill : Form {
         }
 
         if (hasLevel) {
-            // Sleek rising neon equalizer segments (e.g. 5 bars for 20% chunks)
-            int segs = Clamp((int)Math.Round(100.0 / Math.Max(10, tg.Step)), 2, 10);
-            int lit = tg.On ? Clamp((int)Math.Round(tg.Level / (100.0 / segs)), 0, segs) : 0;
+            // Sleek rising 5-bar neon equalizer (supports half-lit bars for 10% steps without overflowing)
+            int segs = Clamp((int)Math.Round(100.0 / Math.Max(20, tg.Step)), 2, 5);
+            float units = tg.On ? Math.Max(0f, Math.Min((float)segs, (float)(tg.Level / (100.0 / segs)))) : 0f;
             float segGap = Math.Max(1.2f, Sc(1) * 1.3f);
             float segW = Math.Max(2f, (ctrlW - segGap * (segs - 1)) / segs);
             float maxBarH = Math.Max(6f, chipH - Sc(7));
             float baseY = chipY + (chipH + maxBarH) / 2f;
-            if (raveMode && tg.On && lit > 0 && !busy) {
+            if (raveMode && tg.On && units > 0.05f && !busy) {
                 DrawNeonGlow(g, ctrlX + ctrlW * 0.5f - maxBarH * 0.5f, chipY + (chipH - maxBarH) / 2f, maxBarH, Sc(4), accent, 120);
             }
             Color dimCol = lightBg ? Color.FromArgb(75, 95, 102, 118) : Color.FromArgb(115, 58, 62, 82);
@@ -1787,10 +1791,22 @@ public class AgentLightsPill : Form {
                 float sh = Math.Max(3f, maxBarH * frac);
                 float sx = ctrlX + si * (segW + segGap);
                 float sy = baseY - sh;
-                bool isLit = si < lit;
-                Color sc = isLit ? Color.FromArgb(a, accent.R, accent.G, accent.B) : dimCol;
-                using (SolidBrush sb = new SolidBrush(sc)) {
-                    DrawRoundedRect(g, null, sb, sx, sy, segW, sh, Math.Max(0.8f, segW * 0.4f));
+                float barFill = Math.Max(0f, Math.Min(1f, units - si));
+                if (barFill >= 0.99f) {
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, accent.R, accent.G, accent.B))) {
+                        DrawRoundedRect(g, null, sb, sx, sy, segW, sh, Math.Max(0.8f, segW * 0.4f));
+                    }
+                } else {
+                    using (SolidBrush db = new SolidBrush(dimCol)) {
+                        DrawRoundedRect(g, null, db, sx, sy, segW, sh, Math.Max(0.8f, segW * 0.4f));
+                    }
+                    if (barFill > 0.05f) {
+                        float fh = Math.Max(2.5f, sh * barFill);
+                        float fy = baseY - fh;
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, accent.R, accent.G, accent.B))) {
+                            DrawRoundedRect(g, null, sb, sx, fy, segW, fh, Math.Max(0.8f, segW * 0.4f));
+                        }
+                    }
                 }
             }
             return;
@@ -2508,6 +2524,9 @@ public class AgentLightsPill : Form {
             // Plain wheel directly over an adjustable toggle chip (e.g. Cloud Orch) steps its % live
             ToggleHit th = ToggleHitAt(e.Location);
             if (reachable && th != null && th.Row.Step > 0 && th.Row.Level >= 0) {
+                bool atMin = !th.Row.On || th.Row.Level <= th.Row.Min;
+                bool atMax = th.Row.On && th.Row.Level >= th.Row.Max;
+                if ((dir < 0 && atMin) || (dir > 0 && atMax)) return;
                 TriggerToggle(th.Row, dir > 0 ? "up" : "down");
             }
         }
@@ -2602,21 +2621,27 @@ public class AgentLightsPill : Form {
                 if (tg.Step > 0 && tg.Level >= 0) {
                     string curTxt = tg.On ? (tg.Level + "%") : "OFF";
                     MenuItem sub = new MenuItem(Amp(tg.Name + " (" + curTxt + ")"));
-                    for (int lv = 100; lv >= 0; lv -= tg.Step) {
+                    int maxLv = Math.Max(tg.Step, tg.Max);
+                    int minLv = Math.Max(0, Math.Min(tg.Min, maxLv));
+                    for (int lv = maxLv; lv >= minLv; lv -= tg.Step) {
                         int targetLv = lv;
                         string note = targetLv == 0 ? " - OFF (Cloud direct)"
                             : (targetLv == tg.Standard ? " - Standard (default)"
-                            : (targetLv == 100 ? " - Max Local"
+                            : (targetLv >= maxLv ? " - Max Saver"
                             : (targetLv >= 80 ? " - Heavy Saver"
-                            : (targetLv >= 40 ? " - Balanced-Light" : " - Light"))));
+                            : (targetLv >= 70 ? " - Saver"
+                            : (targetLv >= 50 ? " - Balanced"
+                            : (targetLv >= 40 ? " - Balanced-Light"
+                            : (targetLv >= 30 ? " - Light-Mid"
+                            : (targetLv >= 20 ? " - Light" : " - Minimal"))))))));
                         MenuItem lvItem = new MenuItem(targetLv + "%" + note, delegate {
                             TriggerToggle(tg, "set:" + targetLv);
                         });
-                        lvItem.Checked = (tg.Level == targetLv);
+                        lvItem.Checked = (tg.On && tg.Level == targetLv);
                         sub.MenuItems.Add(lvItem);
                     }
                     sub.MenuItems.Add(new MenuItem("-"));
-                    sub.MenuItems.Add(new MenuItem(tg.On ? "Quick turn OFF (0%)" : "Quick turn ON (restore last level)", delegate {
+                    sub.MenuItems.Add(new MenuItem(tg.On ? "Turn OFF" : "Turn ON (restore last level)", delegate {
                         TriggerToggle(tg, "toggle");
                     }));
                     cm.MenuItems.Add(sub);
