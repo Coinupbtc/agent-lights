@@ -91,6 +91,8 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 MY_UID = os.getuid()
 _cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0}
 _toggle_lock = threading.Lock()
+_toggle_refresh_lock = threading.Lock()
+_toggle_action_lock = threading.Lock()
 _toggle_cache = {"ts": 0.0, "entries": [], "rows": []}
 TOGGLE_POLL_S = 10.0
 TOGGLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -795,14 +797,15 @@ def _refresh_agy_bg() -> None:
 def _get_agy_usage(now: float) -> dict | None:
     need_refresh = False
     with _usage_lock:
-        if not _usage_state["agy_disk_loaded"]:
-            _usage_state["agy_disk_loaded"] = True
-            saved = _load_usage_file("usage-antigravity.json")
-            if saved and now - float(saved.get("ts") or 0) < USAGE_MAX_STALE_S:
-                _usage_state["agy_data"] = saved
-                _usage_state["agy_ts"] = float(saved.get("ts") or 0)
         interval = USAGE_ERROR_BACKOFF_S if _usage_state["agy_err"] else USAGE_POLL_S
         age_try = now - _usage_state["agy_try_ts"]
+        if not _usage_state["agy_disk_loaded"] or (_usage_state["agy_data"] is None and age_try >= interval):
+            _usage_state["agy_disk_loaded"] = True
+            saved = _load_usage_file("usage-antigravity.json")
+            saved_ts = float(saved.get("ts") or 0) if saved else 0.0
+            if saved and now - saved_ts < USAGE_MAX_STALE_S and saved_ts > _usage_state["agy_ts"]:
+                _usage_state["agy_data"] = saved
+                _usage_state["agy_ts"] = saved_ts
         age_data = now - _usage_state["agy_ts"]
         if not _usage_state["agy_inflight"] and age_try >= interval and (age_data >= USAGE_POLL_S or _usage_state["agy_data"] is None):
             _usage_state["agy_inflight"] = True
@@ -973,46 +976,50 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
     with _toggle_lock:
         if not force and (now - _toggle_cache["ts"]) < TOGGLE_POLL_S and len(_toggle_cache["entries"]) == len(specs):
             return list(_toggle_cache["entries"]), list(_toggle_cache["rows"])
-    entries, rows = [], []
-    for sp in specs:
-        st = _run_toggle_cmd(sp["cmd"], "status", timeout=3.0) or {}
-        is_on = bool(st.get("on", False))
-        ready = bool(st.get("ready", is_on))
-        detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
-        level = _opt_int(st.get("level"), -1, -1, 100)
-        step = _opt_int(st.get("step"), 0, 0, 50)
-        standard = _opt_int(st.get("standard"), -1, -1, 100)
-        entry = {
-            "id": sp["id"],
-            "label": sp["label"],
-            "name": sp["name"],
-            "on": is_on,
-            "ready": ready,
-            "detail": detail,
-        }
-        if level >= 0:
-            entry["level"] = level
-        if step > 0:
-            entry["step"] = step
-        if standard >= 0:
-            entry["standard"] = standard
-        entries.append(entry)
-        rows.append("\t".join(_clean(x) for x in [
-            sp["id"],
-            sp["label"],
-            sp["name"],
-            "1" if is_on else "0",
-            "1" if ready else "0",
-            detail,
-            str(level) if level >= 0 else "",
-            str(step) if step > 0 else "",
-            str(standard) if standard >= 0 else "",
-        ]))
-    with _toggle_lock:
-        _toggle_cache["ts"] = now
-        _toggle_cache["entries"] = entries
-        _toggle_cache["rows"] = rows
-    return entries, rows
+    with _toggle_refresh_lock:
+        with _toggle_lock:
+            if not force and (time.time() - _toggle_cache["ts"]) < TOGGLE_POLL_S and len(_toggle_cache["entries"]) == len(specs):
+                return list(_toggle_cache["entries"]), list(_toggle_cache["rows"])
+        entries, rows = [], []
+        for sp in specs:
+            st = _run_toggle_cmd(sp["cmd"], "status", timeout=3.0) or {}
+            is_on = bool(st.get("on", False))
+            ready = bool(st.get("ready", is_on))
+            detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
+            level = _opt_int(st.get("level"), -1, -1, 100)
+            step = _opt_int(st.get("step"), 0, 0, 50)
+            standard = _opt_int(st.get("standard"), -1, -1, 100)
+            entry = {
+                "id": sp["id"],
+                "label": sp["label"],
+                "name": sp["name"],
+                "on": is_on,
+                "ready": ready,
+                "detail": detail,
+            }
+            if level >= 0:
+                entry["level"] = level
+            if step > 0:
+                entry["step"] = step
+            if standard >= 0:
+                entry["standard"] = standard
+            entries.append(entry)
+            rows.append("\t".join(_clean(x) for x in [
+                sp["id"],
+                sp["label"],
+                sp["name"],
+                "1" if is_on else "0",
+                "1" if ready else "0",
+                detail,
+                str(level) if level >= 0 else "",
+                str(step) if step > 0 else "",
+                str(standard) if standard >= 0 else "",
+            ]))
+        with _toggle_lock:
+            _toggle_cache["ts"] = time.time()
+            _toggle_cache["entries"] = entries
+            _toggle_cache["rows"] = rows
+        return entries, rows
 
 
 def run_toggle(tid: str, action: str = "toggle") -> tuple:
@@ -1025,11 +1032,12 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
     match = next((s for s in _toggle_specs(cfg) if s["id"] == tid), None)
     if not match:
         return 404, {"ok": False, "error": f"unknown toggle {tid}"}
-    res = _run_toggle_cmd(match["cmd"], action, timeout=12.0)
-    if res is None:
-        return 500, {"ok": False, "error": f"toggle command failed for {tid}"}
-    with _toggle_lock:
-        _toggle_cache["ts"] = 0.0
+    with _toggle_action_lock:
+        res = _run_toggle_cmd(match["cmd"], action, timeout=12.0)
+        if res is None:
+            return 500, {"ok": False, "error": f"toggle command failed for {tid}"}
+        with _toggle_lock:
+            _toggle_cache["ts"] = 0.0
     level = _opt_int(res.get("level"), -1, -1, 100)
     step = _opt_int(res.get("step"), 0, 0, 50)
     standard = _opt_int(res.get("standard"), -1, -1, 100)
@@ -1219,7 +1227,34 @@ def _pills() -> list:
             for v in sorted(PILLS.values(), key=lambda v: -v["last"])]
 
 
+class SafeThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, RequestHandlerClass, max_concurrent: int = 32):
+        self._conn_sem = threading.Semaphore(max_concurrent)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address):
+        if not self._conn_sem.acquire(timeout=2.0):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except Exception:
+                pass
+            try:
+                self.close_request(request)
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
     def _send(self, code: int, obj) -> None:
         body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
         self.send_response(code)
@@ -1264,7 +1299,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         if not self._allowed():
             return self._send(403, {"ok": False, "error": "forbidden: wrong or missing token"})
-        n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        try:
+            n = max(0, min(int(self.headers.get("Content-Length") or 0), 4096))
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "bad content-length"})
         raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
         q = parse_qs(raw) if raw and not raw.lstrip().startswith("{") else {}
         qp = parse_qs(u.query)
@@ -1291,6 +1329,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.makedirs(STATE_DIR, exist_ok=True)
     TOKEN = load_token()
-    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    srv = SafeThreadingHTTPServer((BIND, PORT), Handler)
     print(f"agent-lights status on {BIND}:{PORT}", file=sys.stderr, flush=True)
     srv.serve_forever()

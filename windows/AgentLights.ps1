@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.06c"
+$PillVersion = "2026.12.16"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -51,6 +51,7 @@ $StatusUrls = $urls -join ","
 
 try {
 Add-Type -IgnoreWarnings -ErrorAction Stop -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Core -TypeDefinition @'
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -60,6 +61,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -491,6 +493,13 @@ public class AgentLightsPill : Form {
     readonly object toggleLock = new object();
     HashSet<string> togglingIds = new HashSet<string>();
     AutoResetEvent pollWake = new AutoResetEvent(false);
+    volatile bool stopping = false;
+    readonly object urlLock = new object();
+    string stickyUrl = null;
+    Dictionary<string, DateTime> urlCooldown = new Dictionary<string, DateTime>();
+    volatile HttpWebRequest activePollReq = null;
+    PowerModeChangedEventHandler powerHandler = null;
+    NetworkAddressChangedEventHandler netHandler = null;
 
     // appearance & terminal controls (saved to %APPDATA%\AgentLights\appearance.json)
     int termOpacity = 88;                  // 15..100 Windows Terminal opacity (transparent overlay over games!)
@@ -616,7 +625,30 @@ public class AgentLightsPill : Form {
         adoptTimer.Interval = 200;
         adoptTimer.Tick += delegate { AdoptNewWindow(); };
 
+        try { ServicePointManager.DefaultConnectionLimit = 16; } catch { }
+        powerHandler = new PowerModeChangedEventHandler(OnPowerModeChanged);
+        netHandler = new NetworkAddressChangedEventHandler(OnNetworkChanged);
+        try { SystemEvents.PowerModeChanged += powerHandler; } catch { }
+        try { NetworkChange.NetworkAddressChanged += netHandler; } catch { }
+
         Thread t = new Thread(PollLoop); t.IsBackground = true; t.Start();
+    }
+
+    void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e) {
+        if (e.Mode == PowerModes.Resume) {
+            Log("system resumed - resetting server failover and re-polling");
+            ResetFailoverAndWake();
+        }
+    }
+
+    void OnNetworkChanged(object sender, EventArgs e) {
+        ResetFailoverAndWake();
+    }
+
+    void ResetFailoverAndWake() {
+        lock (urlLock) { urlCooldown.Clear(); }
+        try { HttpWebRequest r = activePollReq; if (r != null) r.Abort(); } catch { }
+        try { if (!stopping) pollWake.Set(); } catch { }
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -643,6 +675,11 @@ public class AgentLightsPill : Form {
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e) {
+        stopping = true;
+        try { if (powerHandler != null) SystemEvents.PowerModeChanged -= powerHandler; } catch { }
+        try { if (netHandler != null) NetworkChange.NetworkAddressChanged -= netHandler; } catch { }
+        try { HttpWebRequest r = activePollReq; if (r != null) r.Abort(); } catch { }
+        try { pollWake.Set(); } catch { }
         try { if (settingsDlg != null && !settingsDlg.IsDisposed) settingsDlg.Close(); } catch { }
         try { if (hud != null && !hud.IsDisposed) { hud.HideHud(); hud.Close(); hud.Dispose(); } } catch { }
         try { uiTimer.Stop(); uiTimer.Dispose(); } catch { }
@@ -650,7 +687,6 @@ public class AgentLightsPill : Form {
         try { if (glowSprite != null) { glowSprite.Dispose(); glowSprite = null; } } catch { }
         try { if (labelFont != null) labelFont.Dispose(); } catch { }
         try { if (microFont != null) microFont.Dispose(); } catch { }
-        try { pollWake.Close(); } catch { }
         base.OnFormClosed(e);
     }
 
@@ -970,34 +1006,116 @@ public class AgentLightsPill : Form {
         return null;
     }
 
-    // ---------- polling ----------
+    // ---------- polling (sticky failover + hard-bounded connect/read timeout) ----------
+    List<string> OrderedUrls() {
+        List<string> primary = new List<string>();
+        List<string> fallback = new List<string>();
+        DateTime now = DateTime.UtcNow;
+        lock (urlLock) {
+            string pref = stickyUrl;
+            if (!string.IsNullOrEmpty(pref)) {
+                DateTime until;
+                if (!urlCooldown.TryGetValue(pref, out until) || now >= until) primary.Add(pref);
+                else fallback.Add(pref);
+            }
+            foreach (string raw in urls) {
+                string u = raw.Trim();
+                if (u.Length == 0 || u == pref) continue;
+                DateTime until;
+                if (!urlCooldown.TryGetValue(u, out until) || now >= until) primary.Add(u);
+                else fallback.Add(u);
+            }
+        }
+        // Only try cooled-down URLs if every healthy URL failed (or all are in cooldown)
+        primary.AddRange(fallback);
+        return primary;
+    }
+
+    void MarkUrlGood(string u) {
+        lock (urlLock) {
+            stickyUrl = u;
+            urlCooldown.Remove(u);
+        }
+    }
+
+    void MarkUrlDead(string u) {
+        lock (urlLock) {
+            if (stickyUrl == u) stickyUrl = null;
+            urlCooldown[u] = DateTime.UtcNow.AddSeconds(30);
+        }
+    }
+
+    static WebResponse GetResponseBounded(HttpWebRequest req, int timeoutMs) {
+        IAsyncResult ar = req.BeginGetResponse(null, null);
+        using (WaitHandle wh = ar.AsyncWaitHandle) {
+            if (!wh.WaitOne(timeoutMs)) {
+                try { req.Abort(); } catch { }
+                throw new WebException("timed out after " + timeoutMs + " ms", WebExceptionStatus.Timeout);
+            }
+        }
+        return req.EndGetResponse(ar);
+    }
+
+    static Stream GetRequestStreamBounded(HttpWebRequest req, int timeoutMs) {
+        IAsyncResult ar = req.BeginGetRequestStream(null, null);
+        using (WaitHandle wh = ar.AsyncWaitHandle) {
+            if (!wh.WaitOne(timeoutMs)) {
+                try { req.Abort(); } catch { }
+                throw new WebException("connect timed out after " + timeoutMs + " ms", WebExceptionStatus.Timeout);
+            }
+        }
+        return req.EndGetRequestStream(ar);
+    }
+
     string Fetch(out string err, out string from) {
         err = urls.Length == 0 ? "not set up yet. Run windows\\install.ps1 -Server ... -Token ... (the Linux installer prints the line)" : "";
         from = "";
-        foreach (string u in urls) {
+        string authErr = null;
+        foreach (string u in OrderedUrls()) {
+            if (stopping) return null;
+            HttpWebRequest req = null;
             try {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(u.Trim());
-                req.Timeout = 2000; req.ReadWriteTimeout = 2000; req.Proxy = null;
+                req = (HttpWebRequest)WebRequest.Create(u);
+                req.Timeout = 1800; req.ReadWriteTimeout = 1800; req.Proxy = null;
+                try { req.ServicePoint.ConnectionLeaseTimeout = 30000; } catch { }
                 req.Headers["X-Agent-Lights-Token"] = token;
                 req.Headers["X-Agent-Lights-Pill"] = Version.Length > 0 ? Version : "?";   // the agent machine lists who checks in
-                from = u.Trim();
-                using (WebResponse r = req.GetResponse())
-                using (StreamReader sr = new StreamReader(r.GetResponseStream())) return sr.ReadToEnd();
+                activePollReq = req;
+                from = u;
+                using (WebResponse r = GetResponseBounded(req, 1800))
+                using (StreamReader sr = new StreamReader(r.GetResponseStream())) {
+                    string body = sr.ReadToEnd();
+                    MarkUrlGood(u);
+                    return body;
+                }
             } catch (WebException e) {
                 HttpWebResponse hr = e.Response as HttpWebResponse;
-                err = hr != null && (int)hr.StatusCode == 403 ? "wrong token (403). Copy it again from ~/.config/agent-lights/token" : e.Message;
-            } catch (Exception e) { err = e.Message; }
+                if (hr != null && (int)hr.StatusCode == 403) {
+                    authErr = "wrong token (403). Copy it again from ~/.config/agent-lights/token";
+                    err = authErr;
+                } else {
+                    if (!stopping && e.Status != WebExceptionStatus.RequestCanceled) MarkUrlDead(u);
+                    err = e.Message;
+                }
+            } catch (Exception e) {
+                if (!stopping) MarkUrlDead(u);
+                err = e.Message;
+            } finally {
+                if (activePollReq == req) activePollReq = null;
+            }
         }
+        if (authErr != null) err = authErr;
         return null;
     }
 
     void PollLoop() {
         string logged = null;   // the log gets a line when this changes, not every 2 s
         string lastBody = null;
-        while (true) {
+        while (!stopping) {
           try {
             string err, from;
             string body = Fetch(out err, out from);
+            if (stopping) break;
             string state = body == null ? "can't reach the agent machine: " + err : "connected to " + from;
             if (state != logged) { Log(state); logged = state; }
             if (body == null) {
@@ -1039,8 +1157,9 @@ public class AgentLightsPill : Form {
                     Interlocked.Increment(ref pollSeq);
                 }
             }
-          } catch (Exception e) { Log("poll error (kept polling): " + e); }
-            pollWake.WaitOne(2000);
+          } catch (Exception e) { if (!stopping) Log("poll error (kept polling): " + e); }
+            if (stopping) break;
+            try { pollWake.WaitOne(2000); } catch { break; }
         }
     }
 
@@ -2752,19 +2871,20 @@ public class AgentLightsPill : Form {
     }
 
     string PostClose(string id) {
+        if (stopping) return "closing";
         string last = "no address set up";
-        foreach (string u in urls) {
-            string cu = u.Trim();
-            cu = cu.EndsWith("/status") ? cu.Substring(0, cu.Length - 7) + "/close" : cu.TrimEnd('/') + "/close";
+        foreach (string u in OrderedUrls()) {
+            string cu = u.EndsWith("/status") ? u.Substring(0, u.Length - 7) + "/close" : u.TrimEnd('/') + "/close";
             try {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(cu);
-                req.Method = "POST"; req.Timeout = 10000; req.ReadWriteTimeout = 10000; req.Proxy = null;
+                req.Method = "POST"; req.Timeout = 8000; req.ReadWriteTimeout = 8000; req.Proxy = null;
                 req.ContentType = "application/x-www-form-urlencoded";
                 req.Headers["X-Agent-Lights-Token"] = token;
                 byte[] data = Encoding.ASCII.GetBytes("id=" + Uri.EscapeDataString(id));
                 req.ContentLength = data.Length;
-                using (Stream s = req.GetRequestStream()) s.Write(data, 0, data.Length);
-                using (WebResponse r = req.GetResponse()) { }
+                using (Stream s = GetRequestStreamBounded(req, 2500)) s.Write(data, 0, data.Length);
+                using (WebResponse r = GetResponseBounded(req, 8000)) { }
+                MarkUrlGood(u);
                 return null;
             } catch (WebException e) {
                 HttpWebResponse hr = e.Response as HttpWebResponse;
@@ -2774,8 +2894,9 @@ public class AgentLightsPill : Form {
                     Match m = Regex.Match(body, "\"error\"\\s*:\\s*\"([^\"]*)\"");
                     return m.Success ? m.Groups[1].Value : "HTTP " + (int)hr.StatusCode;
                 }
+                MarkUrlDead(u);
                 last = e.Message;
-            } catch (Exception e) { last = e.Message; }
+            } catch (Exception e) { MarkUrlDead(u); last = e.Message; }
         }
         return last;
     }
@@ -2812,10 +2933,10 @@ public class AgentLightsPill : Form {
     }
 
     string PostToggle(string id, string action) {
+        if (stopping) return "closing";
         string last = "no address set up";
-        foreach (string u in urls) {
-            string tu = u.Trim();
-            tu = tu.EndsWith("/status") ? tu.Substring(0, tu.Length - 7) + "/toggle" : tu.TrimEnd('/') + "/toggle";
+        foreach (string u in OrderedUrls()) {
+            string tu = u.EndsWith("/status") ? u.Substring(0, u.Length - 7) + "/toggle" : u.TrimEnd('/') + "/toggle";
             try {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(tu);
                 req.Method = "POST"; req.Timeout = 12000; req.ReadWriteTimeout = 12000; req.Proxy = null;
@@ -2823,8 +2944,9 @@ public class AgentLightsPill : Form {
                 req.Headers["X-Agent-Lights-Token"] = token;
                 byte[] data = Encoding.ASCII.GetBytes("id=" + Uri.EscapeDataString(id) + "&action=" + Uri.EscapeDataString(action));
                 req.ContentLength = data.Length;
-                using (Stream s = req.GetRequestStream()) s.Write(data, 0, data.Length);
-                using (WebResponse r = req.GetResponse()) { }
+                using (Stream s = GetRequestStreamBounded(req, 2500)) s.Write(data, 0, data.Length);
+                using (WebResponse r = GetResponseBounded(req, 12000)) { }
+                MarkUrlGood(u);
                 return null;
             } catch (WebException e) {
                 HttpWebResponse hr = e.Response as HttpWebResponse;
@@ -2834,8 +2956,9 @@ public class AgentLightsPill : Form {
                     Match m = Regex.Match(body, "\"error\"\\s*:\\s*\"([^\"]*)\"");
                     return m.Success ? m.Groups[1].Value : "HTTP " + (int)hr.StatusCode;
                 }
+                MarkUrlDead(u);
                 last = e.Message;
-            } catch (Exception e) { last = e.Message; }
+            } catch (Exception e) { MarkUrlDead(u); last = e.Message; }
         }
         return last;
     }
@@ -3018,6 +3141,7 @@ public class AgentLightsPill : Form {
     }
 
     void AdoptNewWindow() {
+        if (IsDisposed) return;
         adoptTicks++;
         foreach (IntPtr h in TerminalWindows()) {
             if (!before.Contains(h)) {
