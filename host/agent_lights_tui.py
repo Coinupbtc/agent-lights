@@ -42,7 +42,7 @@ LEVEL_RULES = {
     90: ("Max Saver", "All New E>5L R>60L"),
 }
 
-COLORS = {"red": "\x1b[31m", "yellow": "\x1b[33m", "green": "\x1b[32m", "cyan": "\x1b[36m"}
+COLORS = {"red": "\x1b[31m", "yellow": "\x1b[33m", "subagent": "\x1b[1;32m", "green": "\x1b[32m", "cyan": "\x1b[36m"}
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
 DIM = "\x1b[2m"
@@ -292,9 +292,15 @@ def parse_rows(data):
                     n = int(m.group(2))
                     unit = m.group(3)
                     age_s = n * {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit, 1)
+        if color == "subagent":
+            m = re.search(r"(\d+)\s*subagents?[^\t|]*", desc or "")
+            if m:
+                state = m.group(0).strip()
+            elif not state or state.lower() in ("done", "idle", "green", "ready"):
+                state = "subagent"
         rows.append({"tag": tag, "color": color, "window": window, "sid": sid, "label": label,
                      "desc": desc, "agent": agent, "state": state, "age_s": age_s})
-    order = {"red": 0, "yellow": 1, "green": 2}
+    order = {"red": 0, "yellow": 1, "subagent": 2, "green": 3, "off": 4}
     rows.sort(key=lambda r: (order.get(r["color"], 3), r["age_s"] if isinstance(r["age_s"], (int, float)) else 1e9))
     return rows
 
@@ -405,11 +411,15 @@ def clip_ansi(s, max_w):
 
 
 def _dot(color, on=True):
+    if color == "subagent":
+        return f"{BRIGHT_GREEN}●{BRIGHT_YELLOW}•{RESET}"
     c = COLORS.get(color, "")
     return f"{c}{'●' if on else '○'}{RESET}"
 
 
 def _bright_dot(color):
+    if color == "subagent":
+        return f"{BRIGHT_GREEN}●{BRIGHT_YELLOW}•{RESET}"
     if color == "yellow":
         return f"{BRIGHT_YELLOW}●{RESET}"
     if color == "green":
@@ -422,7 +432,7 @@ def _bright_dot(color):
 def _pill_bar(p, width):
     """Build the hero lights bar line (line 2): dots + labels + right badge."""
     agents = p["agents"] if p else []
-    active = [a for a in agents if a["color"] in ("red", "yellow", "green")]
+    active = [a for a in agents if a["color"] in ("red", "yellow", "subagent", "green")]
     if p and p.get("has_toggle"):
         if p["on"]:
             val = f"{p['level']}%" if p.get("has_level") else "ON"
@@ -503,7 +513,7 @@ def render_screen(data, width, height, err=None, toast=None, plain=False, stats_
     # Reserve bottom 3 lines (toast/notice + 2-line footer)
     avail = height - len(lines) - 3
     closed = parse_closed(data) if data else []
-    active = [a for a in (p["agents"] if p else []) if a["color"] in ("red", "yellow", "green")]
+    active = [a for a in (p["agents"] if p else []) if a["color"] in ("red", "yellow", "subagent", "green")]
     if stats_lines is not None:
         if avail > 0:
             lines.append(f"{DIM}[any key -> back]{RESET}")
@@ -589,6 +599,9 @@ def render_bar(data, plain=False):
     rows = parse_rows(data)
     dots = []
     for a in rows[:6]:
+        if a["color"] == "subagent":
+            dots.append("#[fg=green]●#[fg=yellow]•")
+            continue
         c = a["color"] if a["color"] in COLORS else "green"
         dots.append(f"#[fg={c}]●")
     extra = len(rows) - 6
@@ -866,7 +879,7 @@ def run_tui(args):
         if view == "closed":
             return parse_closed(data)
         p = parse_status(data) if data else None
-        return [a for a in (p["agents"] if p else []) if a["color"] in ("red", "yellow", "green")]
+        return [a for a in (p["agents"] if p else []) if a["color"] in ("red", "yellow", "subagent", "green")]
 
     def clamp_sel():
         nonlocal sel_idx, scroll_top

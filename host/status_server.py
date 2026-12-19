@@ -55,6 +55,7 @@ from urllib.parse import parse_qs, urlsplit
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
 STATE_ROOT = os.path.dirname(STATE_DIR.rstrip("/"))
 CLOSED_DIR = os.path.join(STATE_ROOT, "closed")   # recently ended, for Reopen
+SUBAGENT_DIR = os.environ.get("AGENT_LIGHTS_SUBAGENT_DIR") or os.path.join(STATE_ROOT, "subagents")
 USAGE_POLL_S = int(os.environ.get("AGENT_LIGHTS_USAGE_POLL_S", "60"))
 USAGE_ERROR_BACKOFF_S = 180
 USAGE_MAX_STALE_S = 30 * 60
@@ -74,12 +75,13 @@ KNOWN = {
     "aider": ("Aider", "AD"),
 }
 WORKING_STALE_S = 30 * 60   # "working" with no event for 30 min -> show green, it's probably idle
+SUBAGENT_STALE_S = WORKING_STALE_S   # safety sweep if a subagent crashed without firing Stop
 DROP_S = {"done": 24 * 3600, "working": 24 * 3600, "needs_you": 24 * 3600, "error": 24 * 3600, "ended": 60}
 COLOR = {"working": "yellow", "stale": "green", "done": "green", "interrupted": "green",
-         "needs_you": "red", "error": "red"}
-RANK = {"red": 3, "yellow": 2, "green": 1, "off": 0}
+         "needs_you": "red", "error": "red", "subagent": "subagent"}
+RANK = {"red": 4, "yellow": 3, "subagent": 2, "green": 1, "off": 0}
 WORDS = {"working": "working", "done": "done", "needs_you": "NEEDS YOU", "error": "ERROR", "stale": "quiet",
-         "interrupted": "interrupted"}
+         "interrupted": "interrupted", "subagent": "subagent working"}
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 TMUX_TARGET_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")   # the pill only attaches to names like this
 PLACEHOLDER_RE = re.compile(r"^[a-z0-9_.]+-p\d+\.json$")
@@ -543,6 +545,58 @@ def _read_rec(path: str, name: str):
     return rec
 
 
+def _load_subagents(now: float) -> tuple[dict, dict]:
+    """Active subagent records under SUBAGENT_DIR, counted by (agent, parent sid) and by parent pid."""
+    by_sid, by_pid = {}, {}
+    try:
+        names = [n for n in os.listdir(SUBAGENT_DIR) if n.endswith(".json")]
+    except OSError:
+        return by_sid, by_pid
+    for name in names:
+        p = os.path.join(SUBAGENT_DIR, name)
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        try:
+            age = now - float(rec.get("ts", 0))
+        except (TypeError, ValueError):
+            continue
+        if age > SUBAGENT_STALE_S:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            continue
+        if rec.get("parent_pid"):
+            if _alive({"pid": rec.get("parent_pid"), "start": rec.get("parent_start")}) is False:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                continue
+        agent = rec.get("agent") or ""
+        sids = []
+        if rec.get("parent_sid"):
+            sids.append(rec.get("parent_sid"))
+        for ps in rec.get("parent_sids") or []:
+            if ps and ps not in sids:
+                sids.append(ps)
+        for ps in sids:
+            by_sid[(agent, ps)] = by_sid.get((agent, ps), 0) + 1
+        if rec.get("parent_pid"):
+            try:
+                k = (agent, int(rec["parent_pid"]), str(rec.get("parent_start") or ""))
+            except (TypeError, ValueError):
+                k = None
+            if k is not None:
+                by_pid[k] = by_pid.get(k, 0) + 1
+    return by_sid, by_pid
+
+
 def _load_sessions(now: float) -> list:
     for attempt in range(2):
         sessions = []
@@ -604,6 +658,15 @@ def _load_sessions(now: float) -> list:
         if k[1] and (k not in newest or s["_ts"] > newest[k]["_ts"]):
             newest[k] = s
     sessions = [s for s in sessions if not s["_proc"][1] or newest[s["_proc"]] is s]
+    sub_by_sid, sub_by_pid = _load_subagents(now)
+    for s in sessions:
+        raw_sid = s["id"].split("-", 1)[1] if "-" in s["id"] else s["id"]
+        n_sub = sub_by_sid.get((s["agent"], raw_sid), 0)
+        if n_sub == 0 and s["_proc"][1]:
+            n_sub = sub_by_pid.get((s["agent"], int(s["_proc"][1]), str(s["_proc"][2] or "")), 0)
+        s["subagents"] = n_sub
+        if n_sub > 0 and COLOR.get(s["state"], "green") == "green":
+            s["state"] = "subagent"
     for s in sessions:
         del s["_proc"], s["_ts"]
     sessions.sort(key=lambda s: s["first"])
@@ -1098,11 +1161,19 @@ def snapshot() -> dict:
         for i, s in enumerate(mine, 1):
             color = COLOR.get(s["state"], "green")
             s["label"] = f"{letter}{i}"
-            words = f"{WORDS.get(s['state'], s['state'])} - {s['where']} ({_ago(s['age_s'])})"
+            state_word = WORDS.get(s["state"], s["state"])
+            if s.get("subagents", 0) > 0:
+                n = s["subagents"]
+                noun = "subagent" if n == 1 else "subagents"
+                if s["state"] == "subagent":
+                    state_word = f"{n} {noun} working"
+                else:
+                    state_word += f" (+{n} {noun})"
+            words = f"{state_word} - {s['where']} ({_ago(s['age_s'])})"
             dots.append(f"{letter}:{color}")
             lines.append(f"{letter}{i} {name}: {words}" + ("" if s["window"] else " - NO WINDOW"))
             target = s["tmux"] if TMUX_TARGET_RE.match(s["tmux"] or "") else ""
-            text = f"{s['where']} - {WORDS.get(s['state'], s['state'])} {_ago(s['age_s'])}"
+            text = f"{s['where']} - {state_word} {_ago(s['age_s'])}"
             if s["tab_words"]:
                 text += f" - {s['tab_words']}"
             rows.append("\t".join(_clean(x) for x in

@@ -101,7 +101,7 @@ fi
 if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then
   agents+=(claude)
   r="$(merge_hooks "$HOME/.claude/settings.json" claude claude \
-        SessionStart UserPromptSubmit PreToolUse PostToolUse Notification Stop SessionEnd)"
+        SessionStart UserPromptSubmit PreToolUse PostToolUse Notification SubagentStart SubagentStop Stop SessionEnd)"
   echo "  Claude Code   hooks in ~/.claude/settings.json: $r"
   rs="$(python3 - "$HOME/.claude/settings.json" "python3 $REPO/host/claude_statusline.py" <<'PY'
 import json, sys
@@ -173,8 +173,8 @@ if command -v hermes >/dev/null 2>&1; then
   mkdir -p "$HH/plugins"
   [ -f "$HH/config.yaml" ] && cp -a "$HH/config.yaml" "$HH/config.yaml.bak-agent-lights-$STAMP"
   ln -sfn "$REPO/hermes/agent-lights" "$HH/plugins/agent-lights"
-  if hermes "${HP[@]}" plugins enable --no-allow-tool-override agent-lights >/dev/null 2>&1 \
-     || hermes "${HP[@]}" plugins enable agent-lights >/dev/null 2>&1; then
+  if hermes "${HP[@]}" plugins enable --no-allow-tool-override agent-lights </dev/null >/dev/null 2>&1 \
+     || hermes "${HP[@]}" plugins enable agent-lights </dev/null >/dev/null 2>&1; then
     echo "  Hermes Agent  plugin linked + enabled in $HH (a running Hermes gateway picks it up after a restart)"
   else
     echo "  Hermes Agent  plugin linked in $HH; enable it with:  hermes ${HP[*]} plugins enable agent-lights"

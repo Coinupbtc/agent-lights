@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.16b"
+$PillVersion = "2026.12.19"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -1195,7 +1195,7 @@ public class AgentLightsPill : Form {
             alive.Add(id);
             string prev;
             if (prevColorsReady && prevDotColors.TryGetValue(id, out prev)) {
-                if (prev == "yellow" && cur[i].Color == "green") {
+                if ((prev == "yellow" || prev == "subagent") && cur[i].Color == "green") {
                     doneBurstStart[id] = nowSec;
                 }
             }
@@ -1219,7 +1219,7 @@ public class AgentLightsPill : Form {
         if (HasActiveDoneBurst(animClock.Elapsed.TotalSeconds)) return true;
         foreach (DotRow r in all) {
             if (r.Color == "red") return true;
-            if (raveMode && (r.Color == "yellow" || r.Color == "green")) return true;
+            if (raveMode && (r.Color == "yellow" || r.Color == "green" || r.Color == "subagent")) return true;
         }
         if (raveMode) {
             foreach (UsageRow u in CurrentUsage()) {
@@ -1349,6 +1349,8 @@ public class AgentLightsPill : Form {
                         }
                         using (SolidBrush db = new SolidBrush(accent))
                             g.FillEllipse(db, tx, cy + 5f, 8f, 8f);
+                        if (badge == "SUBAGENT")
+                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(255, 255, 212, 32))) g.FillEllipse(sb, tx + 2f, cy + 7f, 4f, 4f);
                         tx += 15f;
                     }
 
@@ -1476,6 +1478,7 @@ public class AgentLightsPill : Form {
         if (col == "red") return Color.FromArgb(255, 255, 36, 72);
         if (col == "yellow") return Color.FromArgb(255, 255, 206, 28);
         if (col == "green") return Color.FromArgb(255, 28, 255, 168);
+        if (col == "subagent") return Color.FromArgb(255, 28, 255, 168);
         return Color.FromArgb(255, 0, 224, 255);
     }
 
@@ -1483,6 +1486,7 @@ public class AgentLightsPill : Form {
         if (col == "red") return "NEEDS YOU";
         if (col == "yellow") return "WORKING";
         if (col == "green") return "DONE";
+        if (col == "subagent") return "SUBAGENT";
         return "IDLE";
     }
 
@@ -1674,7 +1678,7 @@ public class AgentLightsPill : Form {
             if (!hasFast && cur != null) {
                 for (int ai = 0; ai < cur.Length; ai++) {
                     string col = cur[ai].Color;
-                    if (col == "red" || (raveMode && col == "yellow")) { hasFast = true; break; }
+                    if (col == "red" || (raveMode && (col == "yellow" || col == "subagent"))) { hasFast = true; break; }
                     if (raveMode && col == "green") hasCalm = true;
                 }
             }
@@ -2171,9 +2175,15 @@ public class AgentLightsPill : Form {
                                 glow = LerpColor(Color.FromArgb(0, 242, 124), Color.FromArgb(0, 255, 218), gWave, 255);
                                 glowA = closing ? 35 : (int)(85 + 130 * gWave);
                                 hot = Color.FromArgb(120, 255, 222);
+                            } else if (l == "subagent") {
+                                c = LerpColor(Color.FromArgb(0, 224, 112), Color.FromArgb(56, 255, 204), gWave, alpha);
+                                glow = LerpColor(Color.FromArgb(0, 242, 124), Color.FromArgb(0, 255, 218), gWave, 255);
+                                glowA = closing ? 35 : (int)(90 + 125 * gWave);
+                                hot = Color.FromArgb(255, 232, 85);
                             }
                         } else {
                             if (l == "green") c = Color.FromArgb(alpha, 56, 224, 98);
+                            else if (l == "subagent") c = Color.FromArgb(alpha, 56, 224, 98);
                             else if (l == "yellow") c = Color.FromArgb(alpha, 250, 202, 42);
                             else if (l == "red") c = redFlash > 0.5 ? Color.FromArgb(alpha, 255, 42, 42) : Color.FromArgb(alpha, 88, 16, 18);
                         }
@@ -2185,6 +2195,8 @@ public class AgentLightsPill : Form {
                                 DrawNeonBloom(g, x, y, dot, Sc(8), glow, glowA, Sc(4), hot, closing ? 25 : (int)(135 + 95 * yWave));
                             } else if (l == "green") {
                                 DrawNeonBloom(g, x, y, dot, Sc(9), glow, glowA, Sc(4), hot, closing ? 25 : (int)(95 + 140 * gWave));
+                            } else if (l == "subagent") {
+                                DrawNeonBloom(g, x, y, dot, Sc(9), glow, glowA, Sc(4), hot, closing ? 25 : (int)(105 + 110 * yWave));
                             } else {
                                 DrawNeonGlow(g, x, y, dot, Sc(5), glow, glowA);
                             }
@@ -2240,6 +2252,13 @@ public class AgentLightsPill : Form {
                             // running, but no window shows it (tmux with nobody attached): glowing hollow ring
                             using (Pen ring = new Pen(c, Math.Max(2.2f, dot * 0.2f)))
                                 g.DrawEllipse(ring, x + 1, y + 1, dot - 2, dot - 2);
+                            if (l == "subagent") {
+                                float innerD = Math.Max(3.5f, dot * 0.42f);
+                                float ix = x + (dot - innerD) * 0.5f;
+                                float iy = y + (dot - innerD) * 0.5f;
+                                Color yc = raveMode ? LerpColor(Color.FromArgb(255, 178, 0), Color.FromArgb(255, 248, 72), yWave, alpha) : Color.FromArgb(alpha, 252, 208, 36);
+                                using (SolidBrush yb = new SolidBrush(yc)) g.FillEllipse(yb, ix, iy, innerD, innerD);
+                            }
                         } else {
                             using (SolidBrush b = new SolidBrush(c)) g.FillEllipse(b, x, y, dot, dot);
                             if (raveMode && l == "red") {
@@ -2289,6 +2308,30 @@ public class AgentLightsPill : Form {
                                 float shift = (float)(0.65 * sf * Math.Sin(gPhase));
                                 using (SolidBrush hb = new SolidBrush(Color.FromArgb(closing ? 55 : Clamp((int)(155 + 95 * gWave), 0, 255), 225, 255, 244)))
                                     g.FillEllipse(hb, x + dot * 0.20f + shift, y + dot * 0.15f, hd, hd);
+                            } else if (l == "subagent") {
+                                if (raveMode) {
+                                    using (Pen rim = new Pen(Color.FromArgb(closing ? 55 : (int)(135 + 80 * gWave), 165, 255, 230), 1.0f * sf))
+                                        g.DrawEllipse(rim, x, y, dot, dot);
+                                    float innerD = dot * (closing ? 0.44f : (0.44f + 0.08f * (float)yWave));
+                                    float ix = x + (dot - innerD) * 0.5f;
+                                    float iy = y + (dot - innerD) * 0.5f;
+                                    using (Pen sep = new Pen(Color.FromArgb(closing ? 60 : 155, 6, 36, 20), Math.Max(1.0f, 1.15f * sf)))
+                                        g.DrawEllipse(sep, ix - 0.5f, iy - 0.5f, innerD + 1.0f, innerD + 1.0f);
+                                    Color yc = LerpColor(Color.FromArgb(255, 178, 0), Color.FromArgb(255, 248, 72), yWave, alpha);
+                                    using (SolidBrush yb = new SolidBrush(yc))
+                                        g.FillEllipse(yb, ix, iy, innerD, innerD);
+                                    float hd = innerD * 0.45f;
+                                    using (SolidBrush hb = new SolidBrush(Color.FromArgb(closing ? 45 : (int)(175 + 70 * yWave), 255, 255, 224)))
+                                        g.FillEllipse(hb, ix + innerD * 0.22f, iy + innerD * 0.18f, hd, hd);
+                                } else {
+                                    float innerD = dot * 0.48f;
+                                    float ix = x + (dot - innerD) * 0.5f;
+                                    float iy = y + (dot - innerD) * 0.5f;
+                                    using (Pen sep = new Pen(Color.FromArgb(135, 12, 48, 22), 1.0f))
+                                        g.DrawEllipse(sep, ix - 0.4f, iy - 0.4f, innerD + 0.8f, innerD + 0.8f);
+                                    using (SolidBrush yb = new SolidBrush(Color.FromArgb(alpha, 252, 208, 36)))
+                                        g.FillEllipse(yb, ix, iy, innerD, innerD);
+                                }
                             } else if (raveMode && !hot.IsEmpty) {
                                 float hd = dot * 0.42f;
                                 using (SolidBrush hb = new SolidBrush(hot))

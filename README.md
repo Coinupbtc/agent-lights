@@ -23,6 +23,7 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
 | Dot | Meaning |
 |---|---|
 | 🟢 green | finished, your turn (also after you press Esc) |
+| 🟢 with a 🟡 yellow center | main session is ready, but one or more subagents are still working (automatic for Antigravity subagents and Claude Code `SubagentStart`/`SubagentStop`) |
 | 🟡 yellow | working |
 | 🔴 red, blinking | needs you: a permission prompt or a question, or the last turn errored |
 | ◯ grey ring | no session of that agent |

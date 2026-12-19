@@ -24,6 +24,7 @@ import sys
 import time
 
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
+SUBAGENT_DIR = os.environ.get("AGENT_LIGHTS_SUBAGENT_DIR") or os.path.join(os.path.dirname(STATE_DIR.rstrip("/")), "subagents")
 STATES = ("working", "done", "needs_you", "error", "ended")
 
 # event names, lower-cased, across agents (Claude Code / Codex / Grok / Antigravity: PascalCase;
@@ -231,6 +232,39 @@ def _current(path: str) -> dict:
         return {}
 
 
+def _write_subagent(fname: str, rec: dict) -> None:
+    try:
+        os.makedirs(SUBAGENT_DIR, exist_ok=True)
+        path = os.path.join(SUBAGENT_DIR, fname)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(rec, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _remove_subagent(fname: str) -> None:
+    try:
+        os.remove(os.path.join(SUBAGENT_DIR, fname))
+    except OSError:
+        pass
+
+
+def _sweep_parent_subagents(agent: str, pid, sid: str) -> None:
+    try:
+        for name in os.listdir(SUBAGENT_DIR):
+            if not name.endswith(".json"):
+                continue
+            rec = _current(os.path.join(SUBAGENT_DIR, name))
+            if rec.get("agent") != agent:
+                continue
+            if (pid and str(rec.get("parent_pid")) == str(pid)) or (sid and str(rec.get("parent_sid")) == str(sid)):
+                _remove_subagent(name)
+    except OSError:
+        pass
+
+
 def _arg(name: str, default: str = "") -> str:
     if name in sys.argv:
         i = sys.argv.index(name)
@@ -313,9 +347,37 @@ def main() -> None:
         return  # another agent replaying this one's hooks
     if proc.get("pid") and proc.get("term") and _headless(agent, proc["pid"]):
         proc["term"] = False
+    ev_l = event.lower()
+    if ev_l in ("subagentstart", "subagent_start"):
+        sub_id = str(data.get("agent_id") or data.get("subagent_id") or data.get("subagentId")
+                     or data.get("agentId") or "").replace("/", "_")[:80]
+        psid = str(sid or (f"p{proc['pid']}" if proc.get("pid") else "")).replace("/", "_")[:80]
+        if sub_id and (psid or proc.get("pid")):
+            _write_subagent(f"{agent}-{psid}-{sub_id}.json", {
+                "agent": agent, "parent_sid": psid, "parent_pid": proc.get("pid"),
+                "parent_start": proc.get("start"), "sub_id": sub_id, "state": "working", "ts": time.time(),
+            })
+        return  # never overwrite the parent session's own state file
+    if ev_l in ("subagentstop", "subagent_stop"):
+        sub_id = str(data.get("agent_id") or data.get("subagent_id") or data.get("subagentId")
+                     or data.get("agentId") or "").replace("/", "_")[:80]
+        psid = str(sid or (f"p{proc['pid']}" if proc.get("pid") else "")).replace("/", "_")[:80]
+        if sub_id and (psid or proc.get("pid")):
+            _remove_subagent(f"{agent}-{psid}-{sub_id}.json")
+        return
     if agent == "antigravity" and proc.get("pid") and sid and not given:
         fg = _agy_presence_ids(proc["pid"])
         if fg and str(sid) not in fg:
+            safe_sub = str(sid).replace("/", "_")[:80]
+            fname = f"{agent}-p{proc['pid']}-{safe_sub}.json"
+            if ev_l in DONE or ev_l in END or ev_l in ERROR:
+                _remove_subagent(fname)
+            elif ev_l in START or ev_l in AFTER or ev_l in ASK:
+                _write_subagent(fname, {
+                    "agent": agent, "parent_pid": proc["pid"], "parent_start": proc.get("start"),
+                    "parent_sids": sorted(str(x) for x in fg), "sub_id": safe_sub,
+                    "state": "working", "ts": time.time(),
+                })
             return  # Antigravity subagent inside the same process: leave the main conversation's dot alone
     if not sid:
         # --state without --session: one dot per agent process
@@ -376,6 +438,8 @@ def main() -> None:
     with open(tmp, "w") as f:
         json.dump(rec, f)
     os.replace(tmp, path)
+    if state == "ended":
+        _sweep_parent_subagents(agent, proc.get("pid"), sid)
 
 
 if __name__ == "__main__":
