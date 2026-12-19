@@ -83,5 +83,11 @@ if command -v hermes >/dev/null 2>&1; then
   done
 fi
 
-rm -f "$HOME/.local/bin/agent-lights-open"
+rm -f "$HOME/.local/bin/agent-lights-open" "$HOME/.local/bin/agent-lights-tui"
+if [ -L "$HOME/.local/bin/lights" ] && [[ "$(readlink "$HOME/.local/bin/lights" 2>/dev/null || true)" == *agent_lights_tui.py ]]; then
+  rm -f "$HOME/.local/bin/lights"
+fi
+if [ -f "$HOME/.tmux.conf" ] && grep -q "agent-lights-bar" "$HOME/.tmux.conf" 2>/dev/null; then
+  echo "tmux bar: remove the '# >>> agent-lights-bar >>>' block from ~/.tmux.conf (or run agent_lights_tui.py --tmux-off)"
+fi
 echo "Done. Session records are in ~/.local/state/agent-lights/ (safe to delete)."

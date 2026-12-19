@@ -46,6 +46,7 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
   - **Usage battery % (active services only)**: shows compact 5-hour and weekly battery gauges on the right side of the pill whenever you have an active Antigravity or Claude Code session (hidden automatically when that service has no open tab). Hover the battery meters for reset timers, model group breakdowns, and AI credits; toggle anytime under **Pill colors & style → Show usage battery**.
   - **1-click & adjustable toggle chips (e.g. Cloud Orch)**: optional on/off or percentage-level chips on the pill backed by any script on your Linux machine (`status`, `on`, `off`, `toggle`, plus optional `up`, `down`, `set <min..max>` and `"level"`/`"step"`/`"standard"`/`"min"`/`"max"` JSON fields). Left-click toggles ON/OFF (restoring your last level); **Mouse Wheel** over an adjustable chip steps its `%` live (e.g. `10%` to `90%` in `10%` steps) with a glowing 5-bar half-step neon equalizer; right-click lists every preset plus Turn OFF/ON. Hide or show anytime under **Pill colors & style → Show on/off buttons**.
   - **Pill colors & style**: choose **Rave Neon** (constant 1.8 Hz flashing red alert + expanding sonar ring + full-pill crimson alert border, orbiting solar-gold comet for working yellow, serene emerald-cyan aurora breath + `yellow → green` completion sparkle burst, acrylic glass sheen, and cached neon bloom sprites) or **Classic**; toggle **Zen auto-dim when calm** (softly fades to 58% when idle/green and snaps to 100% on red, completion burst, or hover); adjust pill scale (`80%`–`175%`), background tint (`0%` clear to `100%` solid, `Alt + Wheel`), tint color, opacity, and border.
+- **Mobile / SSH TUI** = a stdlib-only terminal UI (`lights`) plus a live `tmux` status bar for Termius (iOS/Android) and Linux/macOS terminals.
 
 Background agents, cron jobs, headless runs (`claude -p`, `codex exec`) and the Codex or Cursor desktop apps never
 get a dot. Only sessions in a terminal you're actually sitting in front of do.
@@ -107,6 +108,22 @@ claude() {
 ```
 
 Copy it with `codex`, `agent`, `grok` or `hermes` in place of `claude` for those.
+
+### Mobile / SSH Terminal UI (`lights`)
+
+`host/install.sh` installs `agent-lights-tui` automatically (and `lights` too, if that name isn't already taken).
+It's a zero-dependency Python 3 terminal UI (standard library only, no `curses`) that fits narrow phone screens
+like Termius — down to `40×12` with the keyboard open — with a persistent top Hero Lights Bar.
+
+- `↑`/`↓` (or `j`/`k`) pick a session; `Enter` opens or resumes it via `agent-lights-open` or `tmux`.
+- `x` closes the selected session (with confirmation); `n` starts a new session inside `tmux`.
+- `c` views and reopens recently closed sessions.
+- `←`/`→`, `+`/`-`, `1`–`9` or `0` control any configured toggle chip (such as Cloud Orch `%`).
+- `q` quits.
+
+CLI shortcuts: `lights --once`, `lights --bar`, `lights --tmux-on`, `lights --tmux-off`, plus one-shot toggle
+commands like `lights 70`, `lights off` and `lights on`. `--tmux-on` / `--tmux-off` add or remove the optional live
+`tmux` status bar.
 
 ### Your own tags
 
@@ -179,6 +196,8 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
 - A hook never blocks its agent: it prints nothing and always exits 0, even if this folder is deleted.
 - **`host/status_server.py`** (Python standard library only) drops a session the moment its process exits. It works
   out whether the session is in tmux (attached or not), a plain ssh tab or a desktop terminal, and serves `/status`.
+- **`host/agent_lights_tui.py`** is the stdlib-only terminal UI behind `lights` / `agent-lights-tui`, rendering the
+  Hero Lights Bar and session list for phones and SSH terminals, and managing the optional `tmux` status bar.
 - **`windows/AgentLights.ps1`** is a WinForms pill compiled at launch by Windows PowerShell. It polls every 2 s, and
   tries each address you gave in order (e.g. Tailscale first, then LAN). Open writes a small `.cmd` that runs
   `ssh -t <host> ~/.local/bin/agent-lights-open <session>` in a new tab of its own Windows Terminal window.

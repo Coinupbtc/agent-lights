@@ -207,6 +207,19 @@ PY
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$REPO/host/agent-lights-open" "$HOME/.local/bin/agent-lights-open"
 
+# mobile/SSH terminal UI + optional tmux status bar (never clobbers an unrelated 'lights' command)
+chmod +x "$REPO/host/agent_lights_tui.py"
+ln -sfn "$REPO/host/agent_lights_tui.py" "$HOME/.local/bin/agent-lights-tui"
+TUI_CMD="agent-lights-tui"
+if [ ! -e "$HOME/.local/bin/lights" ] && [ ! -L "$HOME/.local/bin/lights" ]; then
+  ln -s "$REPO/host/agent_lights_tui.py" "$HOME/.local/bin/lights"
+  TUI_CMD="lights"
+elif [ -L "$HOME/.local/bin/lights" ] && [[ "$(readlink "$HOME/.local/bin/lights" 2>/dev/null || true)" == *agent_lights_tui.py ]]; then
+  ln -sfn "$REPO/host/agent_lights_tui.py" "$HOME/.local/bin/lights"
+  TUI_CMD="lights"
+fi
+echo "  SSH/Termius   $TUI_CMD (also: agent-lights-tui; optional tmux bar: $TUI_CMD --tmux-on)"
+
 # status server
 if [ -n "${NO_SERVICE:-}" ]; then
   echo "  NO_SERVICE set: start it yourself:  python3 $REPO/host/status_server.py"
@@ -280,6 +293,7 @@ ssh_host="$USER@${addrs[0]}"
 [ "$BIND" = 127.0.0.1 ] && ssh_host="$USER@localhost"
 echo
 echo "Done. Each agent lights up from its next session (Hermes: the next time you start it)."
+echo "Mobile / SSH: run '$TUI_CMD' in Termius or any terminal (add live tmux bar with '$TUI_CMD --tmux-on')."
 if [ -n "${codex_trust:-}" ]; then
   echo "Codex: the next time you start it, it asks you to review the new hooks. Pick \"Trust all and continue\""
   echo "       (they only write the light state). Until you do, Codex sessions get no dot."
