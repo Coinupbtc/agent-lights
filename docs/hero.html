@@ -195,6 +195,29 @@
       0 0 22px rgba(56,255,204,0.65),
       0 0 34px rgba(0,224,112,0.35);
   }
+  /* Subagent LED: green outer circle with glowing yellow inner circle */
+  .led-subagent {
+    background: radial-gradient(circle at 38% 34%, #E1FFF4 0%, #38FFCC 42%, #00E070 100%);
+    box-shadow:
+      0 0 10px rgba(0,224,112,0.95),
+      0 0 22px rgba(56,255,204,0.65),
+      0 0 34px rgba(0,224,112,0.35);
+  }
+  .led-subagent::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: radial-gradient(circle at 38% 34%, #FFFCCD 0%, #ffdc4a 55%, #FFB300 100%);
+    box-shadow:
+      0 0 0 1.5px #0c1d18,
+      0 0 8px rgba(255,220,74,0.95),
+      0 0 14px rgba(255,220,74,0.55);
+  }
   /* Yellow working LED with orbiting arc */
   .led-yellow {
     background: radial-gradient(circle at 38% 34%, #FFFCCD 0%, #FFF848 40%, #FF9A00 100%);
@@ -366,23 +389,23 @@
   /* Legend bar */
   .legend {
     display: flex;
-    justify-content: flex-end;
-    gap: 10px;
+    justify-content: center;
+    gap: 8px;
     flex-wrap: nowrap;
   }
   .legend-pill {
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 7px 13px;
+    gap: 6px;
+    padding: 6px 11px;
     border-radius: 999px;
     background: rgba(18,22,32,0.85);
     border: 1px solid rgba(110,175,220,0.28);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     color: #B8C4D4;
     white-space: nowrap;
-    letter-spacing: 0.2px;
+    letter-spacing: 0.1px;
   }
   .legend-dot {
     width: 8px;
@@ -394,6 +417,27 @@
   .ld-yellow { background: #FFF848; box-shadow: 0 0 8px rgba(255,248,72,0.9); }
   .ld-red    { background: #FF1636; box-shadow: 0 0 8px rgba(255,22,54,0.9); }
   .ld-cyan   { background: #00EEFF; box-shadow: 0 0 8px rgba(0,238,255,0.9); }
+  /* Legend subagent dot: 10px green circle with crisp 5px yellow center */
+  .ld-subagent {
+    position: relative;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #00E070;
+    box-shadow: 0 0 8px rgba(0,224,112,0.9);
+  }
+  .ld-subagent::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: #ffdc4a;
+    box-shadow: 0 0 0 1px #0c1d18, 0 0 5px rgba(255,220,74,0.95);
+  }
 
   /* ============ BOTTOM SHOWCASE ============ */
   .showcase {
@@ -575,6 +619,22 @@
     flex-shrink: 0;
   }
   .mini-led.g { background: radial-gradient(circle at 38% 34%, #E1FFF4, #38FFCC 45%, #00E070); box-shadow: 0 0 6px rgba(0,224,112,0.9); }
+  .mini-led.s {
+    background: radial-gradient(circle at 38% 34%, #E1FFF4, #38FFCC 45%, #00E070);
+    box-shadow: 0 0 6px rgba(0,224,112,0.9);
+  }
+  .mini-led.s::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: #ffdc4a;
+    box-shadow: 0 0 0 1px #0c1d18, 0 0 4px rgba(255,220,74,0.95);
+  }
   .mini-led.y { background: radial-gradient(circle at 38% 34%, #FFFCCD, #FFF848 45%, #FF9A00); box-shadow: 0 0 6px rgba(255,154,0,0.9); }
   .mini-led.r { background: radial-gradient(circle at 38% 34%, #FFF0F4, #FF4868 45%, #FF1636); box-shadow: 0 0 6px rgba(255,22,54,0.9); }
   .mini-div { width: 1px; height: 16px; background: rgba(110,175,220,0.45); position: relative; z-index: 2; }
@@ -791,11 +851,29 @@
   .sdot.red    { background: #FF1636; box-shadow: 0 0 8px rgba(255,22,54,0.95); }
   .sdot.yellow { background: #FFF848; box-shadow: 0 0 8px rgba(255,248,72,0.95); }
   .sdot.green  { background: #00E070; box-shadow: 0 0 8px rgba(0,224,112,0.95); }
+  .sdot.subagent {
+    position: relative;
+    background: #00E070;
+    box-shadow: 0 0 8px rgba(0,224,112,0.95);
+  }
+  .sdot.subagent::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: #ffdc4a;
+    box-shadow: 0 0 0 1px #0c1d18, 0 0 5px rgba(255,220,74,0.95);
+  }
   .hud-row .who { font-weight: 700; color: #E8EDF5; }
   .hud-row .state { font-weight: 600; }
   .hud-row .state.needs { color: #FF6B84; }
   .hud-row .state.work  { color: #FFF07A; }
   .hud-row .state.done  { color: #5CFFB8; }
+  .hud-row .state.subagent { color: #b9ff6e; }
   .hud-row .proj { color: #8A96A8; }
   .hud-row .age  { color: #6E7A8C; font-family: "JetBrains Mono", Consolas, monospace; font-size: 10px; margin-left: auto; }
 
@@ -932,7 +1010,7 @@
           <!-- Tag CL -->
           <div class="tag-group">
             <span class="tag-letter">CL</span>
-            <span class="led led-green"></span>
+            <span class="led led-subagent"></span>
           </div>
           <!-- Tag CX -->
           <div class="tag-group">
@@ -974,10 +1052,11 @@
     </div>
 
     <div class="legend">
-      <div class="legend-pill"><span class="legend-dot ld-green"></span>Aurora Green = Done</div>
-      <div class="legend-pill"><span class="legend-dot ld-yellow"></span>Orbiting Yellow = Working</div>
-      <div class="legend-pill"><span class="legend-dot ld-red"></span>Sonar Red = Needs You</div>
-      <div class="legend-pill"><span class="legend-dot ld-cyan"></span>Batteries + Equalizer = Quota &amp; Cloud Orch</div>
+      <div class="legend-pill"><span class="legend-dot ld-green"></span>Green = Done</div>
+      <div class="legend-pill"><span class="legend-dot ld-subagent"></span>Green+Yellow = Subagents</div>
+      <div class="legend-pill"><span class="legend-dot ld-yellow"></span>Yellow = Working</div>
+      <div class="legend-pill"><span class="legend-dot ld-red"></span>Red = Needs You</div>
+      <div class="legend-pill"><span class="legend-dot ld-cyan"></span>Equalizer = Quota &amp; 10–90% Dial</div>
     </div>
   </div>
 
@@ -1002,7 +1081,7 @@
             <span class="mini-led g"></span>
             <span class="mini-led y"></span>
             <span class="mini-tag">CL</span>
-            <span class="mini-led g"></span>
+            <span class="mini-led s"></span>
             <span class="mini-tag">CX</span>
             <span class="mini-led r"></span>
             <span class="mini-div"></span>
@@ -1027,10 +1106,10 @@
               <span class="term-title">agent-lights — terminal</span>
             </div>
             <div class="term-body">
-              <div><span class="p">$</span> agent-lights status</div>
+              <div><span class="p">$</span> lights --once</div>
               <div><span class="ok">●</span> A1 Antigravity  <span class="dim">done</span> — agent-lights</div>
               <div><span class="ok">●</span> A2 Antigravity  <span class="dim">working</span> — portfolio</div>
-              <div><span class="ok">●</span> CL1 Claude      <span class="dim">done</span> — tests</div>
+              <div><span class="ok">●•</span> CL1 Claude     <span class="dim">2 subagents</span> — tests</div>
               <div><span class="ok">●</span> CX1 Codex       <span class="dim">needs you</span> — api-server</div>
               <div class="term-hint">Click pill: show terminal without stealing keyboard/audio · Ctrl+Wheel: opacity</div>
             </div>
@@ -1055,7 +1134,7 @@
             <span class="mini-led g"></span>
             <span class="mini-led y"></span>
             <span class="mini-tag">CL</span>
-            <span class="mini-led g"></span>
+            <span class="mini-led s"></span>
             <span class="mini-tag">CX</span>
             <span class="mini-led r"></span>
             <span class="mini-div"></span>
@@ -1101,11 +1180,11 @@
                 <span class="age">(2m)</span>
               </div>
               <div class="hud-row">
-                <span class="sdot green"></span>
+                <span class="sdot subagent"></span>
                 <span class="who">CL1 Claude:</span>
-                <span class="state done">done</span>
+                <span class="state subagent">2 subagents</span>
                 <span class="proj">— tests</span>
-                <span class="age">(6m)</span>
+                <span class="age">(12s)</span>
               </div>
             </div>
 
@@ -1130,7 +1209,7 @@
                   <span class="m4"></span>
                   <span class="m5"></span>
                 </span>
-                <span><span class="orch-strong">Cloud Orch: 60%</span> Standard · Wheel ±20% · Right-click presets</span>
+                <span><span class="orch-strong">Cloud Orch: 60%</span> Standard · Wheel ±10% · Right-click presets</span>
               </div>
             </div>
 
@@ -1144,7 +1223,7 @@
   <!-- FOOTER -->
   <div class="footer">
     <div class="footer-left">
-      Antigravity <span class="sep">·</span> Claude Code <span class="sep">·</span> Codex <span class="sep">·</span> Cursor <span class="sep">·</span> Grok <span class="sep">·</span> Hermes <span class="sep">·</span> any agent <span class="sep">·</span> Windows pill + Linux host <span class="sep">·</span> MIT
+      Antigravity <span class="sep">·</span> Claude Code <span class="sep">·</span> Codex <span class="sep">·</span> Cursor <span class="sep">·</span> Grok <span class="sep">·</span> Hermes <span class="sep">·</span> any agent <span class="sep">·</span> Windows pill + Mobile TUI (lights) + tmux bar <span class="sep">·</span> MIT
     </div>
     <div class="footer-right">github.com/Coinupbtc/agent-lights</div>
   </div>

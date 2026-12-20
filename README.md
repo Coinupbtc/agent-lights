@@ -62,7 +62,7 @@ get a dot. Only sessions in a terminal you're actually sitting in front of do.
 
 ## Install
 
-**1. On the Linux machine** (where you run `claude` / `grok` / `hermes`):
+**1. On the Linux machine** (where you run `agy` / `claude` / `codex` / `cursor` / `grok` / `hermes`):
 
 ```bash
 git clone https://github.com/Coinupbtc/agent-lights.git ~/agent-lights
@@ -138,7 +138,7 @@ Add `tags` to pick your own (one to three characters):
 }
 ```
 
-The server rereads it on its own; the pill updates within a couple of seconds.
+The server rereads it on its own; the pill updates within a couple of seconds. Add `"hide_idle": true` if you want to hide grey rings for agents with no open sessions.
 
 ### Optional: 1-click toggle chips (e.g. Cloud Orch)
 
@@ -187,7 +187,7 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
 
 ## How it works
 
-- **Claude Code / Codex / Cursor / Grok:** command hooks run `host/status_hook.py`, which writes one small JSON
+- **Antigravity CLI / Claude Code / Codex / Cursor / Grok:** command hooks run `host/status_hook.py`, which writes one small JSON
   file per session to `~/.local/state/agent-lights/sessions/`. It records the agent's process ID and start time,
   and whether it sits in a real terminal tab. **Hermes:** the `hermes/agent-lights` plugin writes the same files.
 - **Codex** runs hooks in one background server shared by all your Codex windows, so the hook finds the window

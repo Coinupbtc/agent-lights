@@ -187,7 +187,8 @@ def parse_orch_detail(detail, toggle=None):
         level = 0
     if not on:
         level = 0
-    name, rules = LEVEL_RULES.get(level, ("", ""))
+    is_ds41 = (str(toggle.get("id") or "") == "ds41") or ("New >" in (detail or ""))
+    name, rules = LEVEL_RULES.get(level, ("", "")) if is_ds41 else ("", "")
     model, slots = "", ""
     if detail:
         m = re.search(r":\d+\s+([^\s(]+)", detail)
@@ -368,6 +369,7 @@ def parse_status(data):
             lvl = 0
         out["level"] = lvl if out["on"] else 0
         parsed = parse_orch_detail(t.get("detail", ""), t)
+        out["toggle_detail"] = str(t.get("detail") or "").strip()
         out["name"] = parsed["name"]
         out["rules"] = parsed["rules"]
         out["model"] = parsed["model"]
@@ -496,10 +498,13 @@ def render_screen(data, width, height, err=None, toast=None, plain=False, stats_
             elif p["on"]:
                 filled = max(0, min(10, round(p["level"] / 10)))
                 bar = "█" * filled + "░" * (10 - filled)
-                lines.append(f"{lbl}: {p['level']}% {p['name']}  [{bar}] {p['slots'] or '0/3'}")
-                rules = p["rules"] or "N>20L E>25L R>200L"
-                model = p["model"] or "deepseek-v4.1-flash"
-                lines.append(f"{rules} │ {model}")
+                slots = f" {p['slots']}" if p.get("slots") else ""
+                name_part = f" {p['name']}" if p.get("name") else ""
+                lines.append(f"{lbl}: {p['level']}%{name_part}  [{bar}]{slots}")
+                meta = " │ ".join(x for x in (p.get("rules"), p.get("model")) if x)
+                if not meta and p.get("toggle_detail"):
+                    meta = p["toggle_detail"]
+                lines.append(meta)
             else:
                 lines.append(f"{lbl}: OFF  [░░░░░░░░░░]")
                 lines.append("Cloud direct (OFF)")
