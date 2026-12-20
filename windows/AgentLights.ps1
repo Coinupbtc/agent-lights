@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.19"
+$PillVersion = "2026.12.20"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -594,6 +594,140 @@ public class AgentLightsPill : Form {
         return Math.Max(LabelWPx, TextRenderer.MeasureText(tag, labelFont, Size.Empty, TextFormatFlags.NoPadding).Width + Sc(4));
     }
 
+    static string BrandKey(string tag, string hint) {
+        string h = (hint ?? "").ToLowerInvariant();
+        if (h.IndexOf("antigravity") >= 0) return "antigravity";
+        if (h.IndexOf("claude") >= 0) return "claude";
+        if (h.IndexOf("codex") >= 0 || h.IndexOf("openai") >= 0) return "codex";
+        if (h.IndexOf("cursor") >= 0) return "cursor";
+        if (h.IndexOf("gemini") >= 0) return "gemini";
+        if (h.IndexOf("hermes") >= 0) return "hermes";
+        string t = (tag ?? "").Trim().ToUpperInvariant();
+        if (t == "A" || t == "AG") return "antigravity";
+        if (t == "CL" || t == "C") return "claude";
+        if (t == "CX") return "codex";
+        if (t == "CU") return "cursor";
+        if (t == "GE" || t == "G") return "gemini";
+        if (t == "HE" || t == "H") return "hermes";
+        return null;
+    }
+
+    int TagW(string tag, string hint) {
+        if (BrandKey(tag, hint) != null) return Math.Max(LabelWPx, Sc(16));
+        return TagW(tag);
+    }
+
+    static Color BrandTint(string brand, Color fallback, bool rave, bool lightBg, bool reach) {
+        int a = reach ? 245 : 110;
+        if (!rave || lightBg) return Color.FromArgb(a, fallback.R, fallback.G, fallback.B);
+        if (brand == "antigravity") return Color.FromArgb(a, 56, 189, 248);
+        if (brand == "claude") return Color.FromArgb(a, 251, 146, 60);
+        if (brand == "codex") return Color.FromArgb(a, 226, 248, 255);
+        if (brand == "cursor") return Color.FromArgb(a, 196, 181, 253);
+        if (brand == "gemini") return Color.FromArgb(a, 96, 165, 250);
+        if (brand == "hermes") return Color.FromArgb(a, 250, 204, 21);
+        return Color.FromArgb(a, fallback.R, fallback.G, fallback.B);
+    }
+
+    void DrawBrandGlyph(Graphics g, string brand, float cx, float cy, float r, Color col, float strokeW) {
+        using (Pen p = new Pen(col, strokeW))
+        using (SolidBrush br = new SolidBrush(col)) {
+            p.StartCap = LineCap.Round;
+            p.EndCap = LineCap.Round;
+            p.LineJoin = LineJoin.Round;
+            if (brand == "antigravity") {
+                // Sleek orbit-chevron A + subtle orbital arc
+                PointF[] v = new PointF[] {
+                    new PointF(cx - r * 0.72f, cy + r * 0.78f),
+                    new PointF(cx, cy - r * 0.85f),
+                    new PointF(cx + r * 0.72f, cy + r * 0.78f)
+                };
+                g.DrawLines(p, v);
+                g.DrawLine(p, cx - r * 0.36f, cy + r * 0.28f, cx + r * 0.36f, cy + r * 0.28f);
+                using (Pen op = new Pen(Color.FromArgb((int)(col.A * 0.72f), col.R, col.G, col.B), Math.Max(1.0f, strokeW * 0.72f))) {
+                    op.StartCap = LineCap.Round; op.EndCap = LineCap.Round;
+                    g.DrawArc(op, cx - r * 1.02f, cy - r * 0.92f, r * 2.04f, r * 1.84f, 195f, 130f);
+                }
+            } else if (brand == "claude") {
+                // Iconic 8-ray starburst + bright center dot
+                for (int k = 0; k < 8; k++) {
+                    double ang = k * Math.PI / 4.0;
+                    float len = (k % 2 == 0) ? r * 0.95f : r * 0.76f;
+                    float x1 = cx + (float)Math.Cos(ang) * (r * 0.26f);
+                    float y1 = cy + (float)Math.Sin(ang) * (r * 0.26f);
+                    float x2 = cx + (float)Math.Cos(ang) * len;
+                    float y2 = cy + (float)Math.Sin(ang) * len;
+                    g.DrawLine(p, x1, y1, x2, y2);
+                }
+                float cr = r * 0.26f;
+                g.FillEllipse(br, cx - cr, cy - cr, cr * 2f, cr * 2f);
+            } else if (brand == "codex") {
+                // Crisp hexagonal blossom knot (outer hex + inner hex)
+                PointF[] outer = new PointF[6];
+                PointF[] inner = new PointF[6];
+                for (int k = 0; k < 6; k++) {
+                    double a1 = (k * 60.0 - 30.0) * Math.PI / 180.0;
+                    double a2 = (k * 60.0) * Math.PI / 180.0;
+                    outer[k] = new PointF(cx + (float)Math.Cos(a1) * r * 0.92f, cy + (float)Math.Sin(a1) * r * 0.92f);
+                    inner[k] = new PointF(cx + (float)Math.Cos(a2) * r * 0.46f, cy + (float)Math.Sin(a2) * r * 0.46f);
+                }
+                g.DrawPolygon(p, outer);
+                using (Pen ip = new Pen(Color.FromArgb((int)(col.A * 0.85f), col.R, col.G, col.B), Math.Max(1.0f, strokeW * 0.8f)))
+                    g.DrawPolygon(ip, inner);
+            } else if (brand == "cursor") {
+                // 3D isometric cursor cube (outer hex + bright top facet + Y edges)
+                PointF[] hex = new PointF[6];
+                for (int k = 0; k < 6; k++) {
+                    double ang = (k * 60.0 - 90.0) * Math.PI / 180.0;
+                    hex[k] = new PointF(cx + (float)Math.Cos(ang) * r * 0.94f, cy + (float)Math.Sin(ang) * r * 0.94f);
+                }
+                PointF[] topFacet = new PointF[] { hex[0], hex[1], new PointF(cx, cy), hex[5] };
+                using (SolidBrush tb = new SolidBrush(Color.FromArgb((int)(col.A * 0.45f), col.R, col.G, col.B)))
+                    g.FillPolygon(tb, topFacet);
+                g.DrawPolygon(p, hex);
+                g.DrawLine(p, cx, cy, hex[1].X, hex[1].Y);
+                g.DrawLine(p, cx, cy, hex[5].X, hex[5].Y);
+                g.DrawLine(p, cx, cy, hex[3].X, hex[3].Y);
+            } else if (brand == "gemini") {
+                // 4-point diamond sparkle star
+                PointF[] star = new PointF[] {
+                    new PointF(cx, cy - r * 0.96f),
+                    new PointF(cx + r * 0.28f, cy - r * 0.28f),
+                    new PointF(cx + r * 0.96f, cy),
+                    new PointF(cx + r * 0.28f, cy + r * 0.28f),
+                    new PointF(cx, cy + r * 0.96f),
+                    new PointF(cx - r * 0.28f, cy + r * 0.28f),
+                    new PointF(cx - r * 0.96f, cy),
+                    new PointF(cx - r * 0.28f, cy - r * 0.28f)
+                };
+                g.FillPolygon(br, star);
+            } else if (brand == "hermes") {
+                // Sleek winged bolt
+                PointF[] bolt = new PointF[] {
+                    new PointF(cx + r * 0.18f, cy - r * 0.94f),
+                    new PointF(cx - r * 0.56f, cy + r * 0.08f),
+                    new PointF(cx + r * 0.02f, cy + r * 0.08f),
+                    new PointF(cx - r * 0.18f, cy + r * 0.94f),
+                    new PointF(cx + r * 0.56f, cy - r * 0.08f),
+                    new PointF(cx - r * 0.02f, cy - r * 0.08f)
+                };
+                g.FillPolygon(br, bolt);
+            }
+        }
+    }
+
+    void DrawBrandLogo(Graphics g, string brand, float cx, float cy, float sz, Color baseCol, bool rave, bool lightBg, bool reach, int shadowA) {
+        float r = sz * 0.46f;
+        float sw = Math.Max(1.25f, sz * 0.125f);
+        Color tint = BrandTint(brand, baseCol, rave, lightBg, reach);
+        if (shadowA > 0) {
+            DrawBrandGlyph(g, brand, cx, cy + 1f, r, Color.FromArgb(shadowA, 0, 0, 0), sw);
+        } else if (rave && reach && !lightBg) {
+            DrawBrandGlyph(g, brand, cx, cy, r, Color.FromArgb(65, tint.R, tint.G, tint.B), sw * 2.1f);
+        }
+        DrawBrandGlyph(g, brand, cx, cy, r, tint, sw);
+    }
+
     public AgentLightsPill(string urlList, string token, string profile, string sshHost, string openCmd) {
         this.urls = urlList.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
         this.token = token;
@@ -871,7 +1005,7 @@ public class AgentLightsPill : Form {
         int n = (u.FivePct >= 0 ? 1 : 0) + (u.WeekPct >= 0 ? 1 : 0);
         if (n == 0) return 0;
         int w = n * BattW + (n - 1) * BattGapPx;
-        if (showTag) w += TagW(u.Tag) + Sc(3);
+        if (showTag) w += TagW(u.Tag, u.Agent) + Sc(3);
         return w;
     }
     static ToggleRow[] ParseToggles(string s) {
@@ -942,7 +1076,7 @@ public class AgentLightsPill : Form {
         int w = 2 * pad;
         for (int i = 0; i < g.Count; i++) {
             int n = g[i].Count;
-            w += TagW(g[i][0].Letter) + n * dot + (n - 1) * gap;
+            w += TagW(g[i][0].Letter, g[i][0].Text) + n * dot + (n - 1) * gap;
             if (i > 0) w += ggap;
         }
         UsageRow[] ulist = CurrentUsage();
@@ -2119,25 +2253,32 @@ public class AgentLightsPill : Form {
                 for (int gi = 0; gi < groups.Count; gi++) {
                     if (gi > 0) x += ggap;
                     string tag = groups[gi][0].Letter;
-                    float ty = (Height - labelFont.Height) / 2f + 0.5f;
-                    if (shadowA > 0) {
-                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowA, 0, 0, 0))) {
-                            g.DrawString(tag, labelFont, sb, x, ty + 1f);
-                            g.DrawString(tag, labelFont, sb, x - 1f, ty + 1f);
-                        }
-                    } else if (raveMode && reachable && !lightBg) {
-                        // subtle neon-cyan halo under tag letters
-                        using (SolidBrush glowT = new SolidBrush(Color.FromArgb(60, 0, 225, 255)))
-                            g.DrawString(tag, labelFont, glowT, x - 0.5f, ty + 0.5f);
-                    }
+                    string hint = groups[gi][0].Text;
+                    string brand = BrandKey(tag, hint);
+                    int tw = TagW(tag, hint);
                     Color textCol = lightBg
                         ? Color.FromArgb(reachable ? 235 : 110, 22, 24, 30)
                         : raveMode
                             ? Color.FromArgb(reachable ? 245 : 110, 224, 248, 255)
                             : Color.FromArgb(reachable ? 235 : 110, 225, 227, 234);
-                    using (SolidBrush lb = new SolidBrush(textCol))
-                        g.DrawString(tag, labelFont, lb, x - 1f, ty);
-                    x += TagW(tag);
+                    if (brand != null) {
+                        DrawBrandLogo(g, brand, x + tw * 0.44f, Height / 2f, Sc(12), textCol, raveMode, lightBg, reachable, shadowA);
+                    } else {
+                        float ty = (Height - labelFont.Height) / 2f + 0.5f;
+                        if (shadowA > 0) {
+                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowA, 0, 0, 0))) {
+                                g.DrawString(tag, labelFont, sb, x, ty + 1f);
+                                g.DrawString(tag, labelFont, sb, x - 1f, ty + 1f);
+                            }
+                        } else if (raveMode && reachable && !lightBg) {
+                            // subtle neon-cyan halo under tag letters
+                            using (SolidBrush glowT = new SolidBrush(Color.FromArgb(60, 0, 225, 255)))
+                                g.DrawString(tag, labelFont, glowT, x - 0.5f, ty + 0.5f);
+                        }
+                        using (SolidBrush lb = new SolidBrush(textCol))
+                            g.DrawString(tag, labelFont, lb, x - 1f, ty);
+                    }
+                    x += tw;
 
                     for (int i = 0; i < groups[gi].Count; i++) {
                         DotRow row = groups[gi][i];
@@ -2373,13 +2514,19 @@ public class AgentLightsPill : Form {
                         }
                         int startX = x;
                         if (multiU) {
-                            float uty = (Height - labelFont.Height) / 2f + 0.5f;
+                            string uBrand = BrandKey(u.Tag, u.Agent);
+                            int utw = TagW(u.Tag, u.Agent);
                             Color utCol = lightBg
                                 ? Color.FromArgb(235, 22, 24, 30)
                                 : raveMode ? Color.FromArgb(245, 224, 248, 255) : Color.FromArgb(235, 225, 227, 234);
-                            using (SolidBrush ulb = new SolidBrush(utCol))
-                                g.DrawString(u.Tag, labelFont, ulb, x - 1f, uty);
-                            x += TagW(u.Tag) + Sc(3);
+                            if (uBrand != null) {
+                                DrawBrandLogo(g, uBrand, x + utw * 0.44f, Height / 2f, Sc(12), utCol, raveMode, lightBg, true, shadowA);
+                            } else {
+                                float uty = (Height - labelFont.Height) / 2f + 0.5f;
+                                using (SolidBrush ulb = new SolidBrush(utCol))
+                                    g.DrawString(u.Tag, labelFont, ulb, x - 1f, uty);
+                            }
+                            x += utw + Sc(3);
                         }
                         bool drewFirst = false;
                         if (u.FivePct >= 0) {
