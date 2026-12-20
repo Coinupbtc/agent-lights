@@ -17,9 +17,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile-check Python host and Hermes hooks
-        run: python -m py_compile host/*.py hermes/agent-lights/*.py
+        run: python -m py_compile host/*.py host/agent-lights-open hermes/agent-lights/*.py
       - name: Syntax-check shell scripts
-        run: bash -n host/install.sh host/uninstall.sh host/agent-lights-open
+        run: |
+          for f in host/install.sh host/uninstall.sh; do
+            bash -n "$f"
+          done
       - name: Parse-check PowerShell client scripts
         shell: pwsh
         run: |

@@ -176,7 +176,7 @@ def parse_orch_detail(detail, toggle=None):
     """Parse the live /toggle or /status detail string into structured fields.
 
     Live detail looks like:
-      "60% Standard - New >30L | Edit >40L | Read >300L | :8888 deepseek-v4.1-flash (0/3 slots)"
+      "60% Standard - New >30L | Edit >40L | Read >300L | :8888 local-model (0/3 slots)"
     Returns dict with keys: on, level, name, rules, model, slots.
     """
     toggle = toggle or {}
@@ -507,7 +507,8 @@ def render_screen(data, width, height, err=None, toast=None, plain=False, stats_
                 lines.append(meta)
             else:
                 lines.append(f"{lbl}: OFF  [░░░░░░░░░░]")
-                lines.append("Cloud direct (OFF)")
+                off_note = "Cloud direct (OFF)" if p.get("toggle_id") == "ds41" else (p.get("toggle_detail") or "OFF")
+                lines.append(off_note)
         else:
             lines.append("")
             lines.append("")
@@ -580,12 +581,16 @@ def render_screen(data, width, height, err=None, toast=None, plain=False, stats_
     else:
         lines.append("")
     # 2-line footer ALWAYS reserved
-    if p and p.get("has_toggle"):
-        tkey = f"←→:{p['toggle_label']}%" if p.get("has_level") else f"o:{p['toggle_label']}"
-        lines.append(f"↑↓:Pick ↵:Open x:Close n:New {tkey}")
+    if p and p.get("has_toggle") and p.get("has_level"):
+        lines.append(f"↑↓:Pick ↵:Open x:Close n:New ←→:{p['toggle_label']}%")
+        has_stats = (p.get("toggle_id") == "ds41") or bool(os.environ.get("AGENT_LIGHTS_TOGGLE_CMD", "").strip())
+        lines.append("1-9:Set% 0:Off c:Closed s:Stats q:Quit" if has_stats else "1-9:Set% 0:Off c:Closed q:Quit")
+    elif p and p.get("has_toggle"):
+        lines.append(f"↑↓:Pick ↵:Open x:Close n:New o:{p['toggle_label']}")
+        lines.append("c:Closed q:Quit")
     else:
-        lines.append("↑↓:Pick ↵:Open x:Close n:New c:Closed q:Quit")
-    lines.append("1-9:Set% 0:Off c:Closed s:Stats q:Quit")
+        lines.append("↑↓:Pick ↵:Open x:Close n:New")
+        lines.append("c:Closed q:Quit")
     out = []
     for ln in lines[:height]:
         ln = clip_ansi(ln, width)
@@ -1244,8 +1249,9 @@ def summarize_toggle(res, action, fallback_label="Toggle"):
     detail = toggle.get("detail", "") if isinstance(toggle, dict) else ""
     parsed = parse_orch_detail(detail, toggle)
     if not parsed["on"]:
-        return f"{label}: OFF ({parsed['name']})"
-    parts = [f"{label}: {parsed['level']}% {parsed['name']}"]
+        return f"{label}: OFF ({parsed['name']})" if parsed["name"] else f"{label}: OFF"
+    head = f"{label}: {parsed['level']}% {parsed['name']}" if parsed["name"] else f"{label}: {parsed['level']}%"
+    parts = [head]
     if parsed["rules"]:
         parts.append(f"({parsed['rules']})")
     tail = ""
