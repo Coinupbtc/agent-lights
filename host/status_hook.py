@@ -18,10 +18,17 @@ sits in a terminal (a tab) rather than a background session or a headless/cron r
 Some agents also run the hooks written for another one (Grok replays ~/.claude/settings.json). A hook
 whose --agent doesn't match the process that ran it steps aside; that agent's own hook records it.
 """
+from __future__ import annotations
+
 import json
 import os
 import sys
 import time
+
+_HOST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HOST_DIR not in sys.path:
+    sys.path.insert(0, _HOST_DIR)
+import proc_compat as _pc
 
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
 SUBAGENT_DIR = os.environ.get("AGENT_LIGHTS_SUBAGENT_DIR") or os.path.join(os.path.dirname(STATE_DIR.rstrip("/")), "subagents")
@@ -51,12 +58,8 @@ SIGNS = (("claude", "claude"), ("codex", "codex"), ("cursor", "cursor-agent"), (
 
 
 def _stat(pid: int):
-    """-> (comm, ppid, tty_nr, starttime) from /proc/<pid>/stat."""
-    with open(f"/proc/{pid}/stat") as f:
-        s = f.read()
-    comm = s[s.index("(") + 1:s.rindex(")")]
-    rest = s[s.rindex(")") + 2:].split()
-    return comm, int(rest[1]), int(rest[4]), rest[19]
+    """-> (comm, ppid, tty_nr, starttime) cross-platform via proc_compat."""
+    return _pc.stat_proc(pid)
 
 
 def _agent_proc():
@@ -68,10 +71,9 @@ def _agent_proc():
         comm, ppid, tty, start = _stat(pid)
         if comm not in WRAPPERS:
             out = {"pid": pid, "start": start, "term": tty != 0 and not _background(pid), "_who": _who(pid, comm)}
-            try:
-                out["proc_cwd"] = os.readlink(f"/proc/{pid}/cwd")   # where a resume must run
-            except OSError:
-                pass   # Cursor hides its /proc entries; its events carry the folder instead
+            pcwd = _pc.proc_cwd(pid)
+            if pcwd:
+                out["proc_cwd"] = pcwd   # where a resume must run
             argv0 = (_argv(pid) or [""])[0]
             if argv0.startswith("/"):
                 out["argv0"] = argv0   # Reopen finds the agent here when it isn't on ssh's PATH (nvm etc.)
@@ -83,17 +85,7 @@ def _agent_proc():
 def _who(pid: int, comm: str) -> str:
     """Which known agent this process is ('' = can't tell): its name, its program names, or a folder of
     its binary's path (~/.local/share/claude/versions/..., .../cursor-agent/versions/.../node)."""
-    names = {comm.lower()}
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            argv = f.read().split(b"\0")[:2]
-        names |= {os.path.basename(a.decode(errors="replace")).lower() for a in argv}
-    except OSError:
-        pass
-    try:
-        names |= set(os.readlink(f"/proc/{pid}/exe").lower().split("/"))
-    except OSError:
-        pass
+    names = _pc.exe_names(pid, comm)
     for agent, sign in SIGNS:
         if sign in names:
             return agent
@@ -101,19 +93,12 @@ def _who(pid: int, comm: str) -> str:
 
 
 def _argv(pid: int) -> list:
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
-    except OSError:
-        return []
+    return _pc.argv(pid)
 
 
 def _alive(rec: dict) -> bool:
     try:
-        pid = int(rec["pid"])
-        with open(f"/proc/{pid}/stat") as f:
-            zombie = f.read().rsplit(")", 1)[1].split()[0] in ("Z", "X")
-        return _stat(pid)[3] == str(rec.get("start")) and not zombie
+        return _pc.is_alive(int(rec["pid"]), str(rec.get("start") or ""))
     except Exception:
         return False
 
@@ -143,22 +128,22 @@ def _codex_window(sid: str, cwd: str, transcript: str, prev: dict) -> dict:
     except OSError:
         pass
     best = None
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
+    for info in _pc.list_procs_snapshot(comm_filter="codex"):
+        pid = info["pid"]
+        tty = info["tty"]
+        start = info["start"]
+        if tty == 0 or info["zombie"]:
             continue
-        pid = int(name)
         try:
-            comm, _ppid, tty, start = _stat(pid)
-            if comm != "codex" or tty == 0:
-                continue
             argv = _argv(pid)
             if any(a == "app-server" for a in argv):
                 continue
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                env = dict(kv.split(b"=", 1) for kv in f.read().split(b"\0") if b"=" in kv)
-            if env.get(b"CODEX_HOME", b"").decode(errors="replace") != home:
+            env = _pc.proc_environ(pid)
+            if env and env.get("CODEX_HOME", "") != home:
                 continue
-            pcwd = os.readlink(f"/proc/{pid}/cwd")
+            pcwd = _pc.proc_cwd(pid)
+            if not pcwd:
+                continue
         except (OSError, ValueError):
             continue
         for flag in ("-C", "--cd"):
@@ -194,17 +179,9 @@ def _agy_presence_ids(pid: int) -> set:
     """Open presence/<conversationId>.lock fds on an agy process = its active foreground conversation(s).
     Subagents share the agy process without a presence lock, so this keeps subagent hooks off the pill."""
     ids = set()
-    try:
-        fd_dir = f"/proc/{pid}/fd"
-        for name in os.listdir(fd_dir):
-            try:
-                target = os.readlink(os.path.join(fd_dir, name))
-            except OSError:
-                continue
-            if target.endswith(".lock") and "/presence/" in target:
-                ids.add(os.path.basename(target)[:-5])
-    except OSError:
-        pass
+    for target in _pc.proc_fd_targets(pid):
+        if target.endswith(".lock") and "/presence/" in target:
+            ids.add(os.path.basename(target)[:-5])
     return ids
 
 
@@ -213,14 +190,15 @@ def _background(pid: int) -> bool:
     for _ in range(8):
         if pid <= 1:
             return False
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read()
-        except OSError:
+        cmd = "\0".join(_argv(pid)).encode("utf-8", "replace")
+        if not cmd:
             return False
         if b"bg-pty-host" in cmd or b"bg-spare" in cmd or b"daemon\0run" in cmd:
             return True
-        pid = _stat(pid)[1]
+        try:
+            pid = _stat(pid)[1]
+        except Exception:
+            return False
     return False
 
 

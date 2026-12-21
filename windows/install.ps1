@@ -1,5 +1,9 @@
 # Agent Lights, Windows side: the pill. From the repo folder (the Linux installer prints this line for you):
 #   powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Server <host> -Token <token> -SshHost <you@host>
+# Or with ONE command from anywhere on Windows 10/11 (no ZIP download needed):
+#   irm https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/windows/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/windows/install.ps1))) -Server <host> -Token <token> -SshHost <you@host>
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/windows/install.ps1))) -Local
 # Re-run without arguments after an update: the saved settings are kept.
 # Touches only: %LOCALAPPDATA%\AgentLights (the pill), %APPDATA%\AgentLights (settings, position, log) and a
 # Startup-folder shortcut. No SSH keys, SSH config or Windows Terminal settings are changed.
@@ -8,13 +12,63 @@ param(
     [string]$Token = "",        # contents of ~/.config/agent-lights/token on the agent machine
     [string]$SshHost = "",      # what you type after `ssh` to reach it, e.g. you@192.168.1.20
     [string]$OpenCmd = "",      # default ~/.local/bin/agent-lights-open
-    [string]$TermProfile = ""   # a Windows Terminal profile name; empty = your default profile
+    [string]$TermProfile = "",  # a Windows Terminal profile name; empty = your default profile
+    [switch]$Local,             # same-PC setup: server 127.0.0.1:8777, token auto-read from ~/.config/agent-lights/token
+    [string]$RepoRef = "main"   # branch/tag used when self-bootstrapping (piped installs)
 )
 $ErrorActionPreference = "Stop"
-$src  = Split-Path -Parent $MyInvocation.MyCommand.Path
+# Self-bootstrap: when piped to `iex` or invoked via ScriptBlock::Create there is no script file on disk.
+$piped = [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)
+$src  = if ($piped) { "" } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $dest = Join-Path $env:LOCALAPPDATA "AgentLights"
 $cfgDir = Join-Path $env:APPDATA "AgentLights"
 $cfgFile = Join-Path $cfgDir "config.json"
+
+$needDownload = $piped -or -not (Test-Path (Join-Path $src "AgentLights.ps1"))
+if ($needDownload) {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $pillUrl = "https://raw.githubusercontent.com/Coinupbtc/agent-lights/$RepoRef/windows/AgentLights.ps1"
+    $tmpPill = Join-Path $env:TEMP "AgentLights.ps1"
+    Invoke-WebRequest -Uri $pillUrl -OutFile $tmpPill -UseBasicParsing
+    $pillText = Get-Content -Raw $tmpPill
+    if (-not $pillText -or $pillText -notmatch "AgentLightsPill") {
+        throw "Downloaded AgentLights.ps1 looks wrong (empty or missing AgentLightsPill). Check your connection and -RepoRef ('$RepoRef')."
+    }
+    $src = $env:TEMP
+}
+
+# -Local: same-PC setup. Default the server.
+if ($Local -and -not $Server) { $Server = "127.0.0.1:8777" }
+
+# Zero-friction first run: bare `irm ... | iex` with nothing saved yet walks the user to a working pill.
+$savedCfg = $null
+if (Test-Path $cfgFile) {
+    try { $savedCfg = Get-Content -Raw $cfgFile | ConvertFrom-Json } catch { }
+}
+$hasSaved = $savedCfg -and $savedCfg.server -and $savedCfg.token
+if (-not $Server -and -not $Local -and -not $hasSaved -and [Environment]::UserInteractive) {
+    Write-Host "Agent Lights first-time setup (press Enter to accept the defaults):" -ForegroundColor Cyan
+    $inServer = Read-Host "  Agent machine address (host, host:port or full URL) [127.0.0.1:8777 for same PC/WSL]"
+    if ($inServer) { $Server = $inServer.Trim() } else { $Server = "127.0.0.1:8777" }
+}
+
+# Only auto-read a local/WSL token when targeting localhost/127.0.0.1 (never hijack a remote server's token).
+$isLocalTarget = $Local -or ($Server -match "^(https?://)?(localhost|127\.0\.0\.1)(:\d+)?(/|$)")
+if (-not $Token -and $isLocalTarget) {
+    $tokPath = Join-Path $env:USERPROFILE ".config\agent-lights\token"
+    if (Test-Path $tokPath) {
+        try { $Token = (Get-Content -Raw $tokPath).Trim() } catch { }
+    } elseif (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        try {
+            $wslTok = (& wsl.exe cat ~/.config/agent-lights/token 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $wslTok) { $Token = ([string]$wslTok).Trim() }
+        } catch { }
+    }
+}
+if (-not $Token -and -not $hasSaved -and [Environment]::UserInteractive) {
+    $inToken = Read-Host "  Token (contents of ~/.config/agent-lights/token on the agent machine; Enter to skip)"
+    if ($inToken) { $Token = $inToken.Trim() }
+}
 
 if (-not (Get-Command wt.exe -ErrorAction SilentlyContinue)) {
     Write-Host "Windows Terminal (wt.exe) was not found. Install it from the Microsoft Store, then run this again." -ForegroundColor Yellow
@@ -95,3 +149,5 @@ Write-Host "Click the pill again = tuck it away (the keyboard goes back to your 
 Write-Host "Right-click a dot = 1-click Open or Close for that session, plus Quick close, Close terminal window, Terminal transparency & scale, and Rave Neon / Classic pill styles."
 Write-Host "Ctrl+Wheel over the pill = live terminal transparency; Shift+Wheel = live terminal scale; Alt+Wheel = pill tint."
 Write-Host "Games: use borderless / windowed fullscreen. Nothing can draw over exclusive fullscreen."
+Write-Host ""
+Write-Host "Re-run anytime to update the pill: saved settings are kept. Same PC? Add -Local. Remote? Pass -Server/-Token/-SshHost."

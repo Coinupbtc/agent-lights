@@ -5,11 +5,18 @@ set -euo pipefail
 STAMP="$(date +%Y%m%d-%H%M%S)"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-if systemctl --user show-environment >/dev/null 2>&1; then
+if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+  PLIST="$HOME/Library/LaunchAgents/com.agent-lights.server.plist"
+  launchctl bootout "gui/$(id -u)/com.agent-lights.server" >/dev/null 2>&1 \
+    || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+  rm -f "$PLIST"
+elif systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user disable --now agent-lights.service >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/agent-lights.service" "$UNIT_DIR/agent-lights-fail.service"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+else
+  rm -f "$UNIT_DIR/agent-lights.service" "$UNIT_DIR/agent-lights-fail.service"
 fi
-rm -f "$UNIT_DIR/agent-lights.service" "$UNIT_DIR/agent-lights-fail.service"
-systemctl --user daemon-reload >/dev/null 2>&1 || true
 echo "status server: stopped and removed"
 
 # take our hook out of an agent's JSON hooks file (backed up first); everything else in it stays
@@ -76,14 +83,14 @@ if command -v hermes >/dev/null 2>&1; then
   for d in "${HERMES_HOME:-$HOME/.hermes}" "$HOME"/.hermes/profiles/*; do
     if [ -L "$d/plugins/agent-lights" ]; then
       p="$(basename "$d")"; HP=(); [ "$d" != "$HOME/.hermes" ] && [ "$d" != "${HERMES_HOME:-}" ] && HP=(-p "$p")
-      hermes "${HP[@]}" plugins disable agent-lights >/dev/null 2>&1 || true
+      hermes ${HP[@]+"${HP[@]}"} plugins disable agent-lights >/dev/null 2>&1 || true
       rm -f "$d/plugins/agent-lights"
       echo "Hermes: plugin removed from $d"
     fi
   done
 fi
 
-rm -f "$HOME/.local/bin/agent-lights-open" "$HOME/.local/bin/agent-lights-tui"
+rm -f "$HOME/.local/bin/agent-lights-open" "$HOME/.local/bin/agent-lights-tui" "$HOME/.local/bin/agent-lights-orch"
 if [ -L "$HOME/.local/bin/lights" ] && [[ "$(readlink "$HOME/.local/bin/lights" 2>/dev/null || true)" == *agent_lights_tui.py ]]; then
   rm -f "$HOME/.local/bin/lights"
 fi

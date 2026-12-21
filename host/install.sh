@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Agent Lights, Linux side (the machine your agents run on): hooks for whichever of Antigravity CLI,
+# Agent Lights, host side (the machine your agents run on): hooks for whichever of Antigravity CLI,
 # Claude Code, Codex, Cursor CLI, Grok CLI and Hermes Agent you have, plus the status server the pill polls.
+# Works on Linux (systemd or not, WSL, Docker, Raspberry Pi) and macOS (LaunchAgent).
 # Safe to re-run. Every config it edits is backed up first as <file>.bak-agent-lights-<time>.
 #
 #   bash host/install.sh                                # the usual
@@ -17,6 +18,7 @@ PORT="${AGENT_LIGHTS_PORT:-8777}"
 BIND="${AGENT_LIGHTS_BIND:-0.0.0.0}"
 TOKEN_FILE="${AGENT_LIGHTS_TOKEN_FILE:-$HOME/.config/agent-lights/token}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+OS="$(uname -s)"
 command -v python3 >/dev/null || { echo "python3 is required"; exit 1; }
 case "$REPO" in *" "*) echo "Move the repo to a folder without spaces in its path first."; exit 1 ;; esac
 
@@ -173,11 +175,11 @@ if command -v hermes >/dev/null 2>&1; then
   mkdir -p "$HH/plugins"
   [ -f "$HH/config.yaml" ] && cp -a "$HH/config.yaml" "$HH/config.yaml.bak-agent-lights-$STAMP"
   ln -sfn "$REPO/hermes/agent-lights" "$HH/plugins/agent-lights"
-  if hermes "${HP[@]}" plugins enable --no-allow-tool-override agent-lights </dev/null >/dev/null 2>&1 \
-     || hermes "${HP[@]}" plugins enable agent-lights </dev/null >/dev/null 2>&1; then
+  if hermes ${HP[@]+"${HP[@]}"} plugins enable --no-allow-tool-override agent-lights </dev/null >/dev/null 2>&1 \
+     || hermes ${HP[@]+"${HP[@]}"} plugins enable agent-lights </dev/null >/dev/null 2>&1; then
     echo "  Hermes Agent  plugin linked + enabled in $HH (a running Hermes gateway picks it up after a restart)"
   else
-    echo "  Hermes Agent  plugin linked in $HH; enable it with:  hermes ${HP[*]} plugins enable agent-lights"
+    echo "  Hermes Agent  plugin linked in $HH; enable it with:  hermes ${HP[*]-} plugins enable agent-lights"
   fi
 fi
 if [ ${#agents[@]} -eq 0 ]; then
@@ -188,7 +190,7 @@ fi
 # which agents get a slot on the pill (~/.config/agent-lights/config.json; your tags and other settings stay)
 CONFIG="${AGENT_LIGHTS_CONFIG:-$HOME/.config/agent-lights/config.json}"
 mkdir -p "$(dirname "$CONFIG")"
-python3 - "$CONFIG" "${agents[@]}" <<'PY'
+python3 - "$CONFIG" ${agents[@]+"${agents[@]}"} <<'PY'
 import json, sys
 path, found = sys.argv[1], sys.argv[2:]
 try:
@@ -220,11 +222,122 @@ elif [ -L "$HOME/.local/bin/lights" ] && [[ "$(readlink "$HOME/.local/bin/lights
 fi
 echo "  SSH/Termius   $TUI_CMD (also: agent-lights-tui; optional tmux bar: $TUI_CMD --tmux-on)"
 
+# Universal Cloud Orchestrator toggle: one command to point the pill at any local AI server
+# (Ollama, LM Studio, vLLM, llama.cpp, TensorFold, Jan, MLX, ...). Existing custom toggles
+# (e.g. your own 'ds41') are never touched.
+ORCH_BIN="$HOME/.local/bin/agent-lights-orch"
+orch_detected=""
+if [ -f "$REPO/host/cloud_orch_toggle.py" ]; then
+  chmod +x "$REPO/host/cloud_orch_toggle.py" 2>/dev/null || true
+  ln -sfn "$REPO/host/cloud_orch_toggle.py" "$ORCH_BIN"
+  orch_detected="$(python3 - "$REPO/host/cloud_orch_toggle.py" <<'PY'
+import json, subprocess, sys
+try:
+    r = subprocess.run([sys.executable, sys.argv[1], "detect"], capture_output=True, text=True, timeout=4)
+    d = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+    eps = d.get("endpoints") or []
+    if isinstance(eps, list) and eps:
+        print(", ".join(str(x) for x in eps))
+except Exception:
+    pass
+PY
+)"
+  if [ -n "$orch_detected" ] || [ -n "${AGENT_LIGHTS_ENABLE_ORCH:-}" ]; then
+    orch_added="$(python3 - "$CONFIG" "$ORCH_BIN" <<'PY'
+import json, sys
+path, orch_bin = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+except (OSError, ValueError):
+    cfg = {}
+if isinstance(cfg.get("toggles"), list) and len(cfg.get("toggles")) > 0:
+    print("kept")
+    raise SystemExit
+cfg["toggles"] = [{
+    "id": "cloud-orch",
+    "label": "Cloud Orch",
+    "name": "Cloud Orchestrator",
+    "cmd": orch_bin,
+}]
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+print("added")
+PY
+)"
+    if [ "$orch_added" = "added" ]; then
+      if [ -n "$orch_detected" ]; then
+        echo "  Cloud Orch    enabled on pill (local AI detected: $orch_detected)"
+      else
+        echo "  Cloud Orch    enabled on pill (AGENT_LIGHTS_ENABLE_ORCH=1)"
+      fi
+    else
+      echo "  Cloud Orch    local AI detected ($orch_detected); kept your existing toggles"
+    fi
+  fi
+fi
+
 # status server
 if [ -n "${NO_SERVICE:-}" ]; then
   echo "  NO_SERVICE set: start it yourself:  python3 $REPO/host/status_server.py"
+elif [ "$OS" = "Darwin" ]; then
+  # macOS: LaunchAgent (launchd) keeps the server alive and starts it at login
+  PLIST="$HOME/Library/LaunchAgents/com.agent-lights.server.plist"
+  LOG_FILE="$HOME/Library/Logs/agent-lights.log"
+  PY3="$(command -v python3)"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agent-lights.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$PY3</string>
+        <string>$REPO/host/status_server.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>AGENT_LIGHTS_PORT</key>
+        <string>$PORT</string>
+        <key>AGENT_LIGHTS_BIND</key>
+        <string>$BIND</string>
+        <key>AGENT_LIGHTS_TOKEN_FILE</key>
+        <string>$TOKEN_FILE</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$LOG_FILE</string>
+    <key>StandardErrorPath</key>
+    <string>$LOG_FILE</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/com.agent-lights.server" >/dev/null 2>&1 \
+    || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+  if launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 \
+     || launchctl load "$PLIST" >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+      sleep 0.5
+    done
+  fi
+  if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    echo "  status server running on $BIND:$PORT (LaunchAgent com.agent-lights.server; logs: $LOG_FILE)"
+  else
+    echo "  status server did not answer; check: launchctl print gui/$(id -u)/com.agent-lights.server"
+    echo "  and the log at $LOG_FILE (or start it by hand: python3 $REPO/host/status_server.py)"
+    exit 1
+  fi
 elif ! systemctl --user show-environment >/dev/null 2>&1; then
-  echo "  No systemd user session here (WSL without systemd?). Start the server yourself, e.g.:"
+  echo "  No systemd user session here (WSL without systemd? Docker? minimal server?). Start the server yourself, e.g.:"
   echo "      nohup python3 $REPO/host/status_server.py >/dev/null 2>&1 &"
 else
   mkdir -p "$UNIT_DIR"
@@ -284,7 +397,12 @@ if command -v tailscale >/dev/null 2>&1; then
   ts="$(tailscale ip -4 2>/dev/null | head -1 || true)"
   [ -n "$ts" ] && addrs+=("$ts")
 fi
-lan="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(192\.168|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)' | head -1 || true)"
+if [ "$OS" = "Darwin" ]; then
+  lan="$(ipconfig getifaddr en0 2>/dev/null || true)"
+  [ -z "$lan" ] && lan="$(ipconfig getifaddr en1 2>/dev/null || true)"
+else
+  lan="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(192\.168|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)' | head -1 || true)"
+fi
 [ -n "$lan" ] && addrs+=("$lan")
 [ "$BIND" = 127.0.0.1 ] && addrs=(localhost)
 [ ${#addrs[@]} -gt 0 ] || addrs=("<this machine's address>")
@@ -294,14 +412,28 @@ ssh_host="$USER@${addrs[0]}"
 echo
 echo "Done. Each agent lights up from its next session (Hermes: the next time you start it)."
 echo "Mobile / SSH: run '$TUI_CMD' in Termius or any terminal (add live tmux bar with '$TUI_CMD --tmux-on')."
+echo "Menu bars:    macOS SwiftBar or Linux Waybar:  $TUI_CMD --bar-plain"
 if [ -n "${codex_trust:-}" ]; then
   echo "Codex: the next time you start it, it asks you to review the new hooks. Pick \"Trust all and continue\""
   echo "       (they only write the light state). Until you do, Codex sessions get no dot."
 fi
 echo
-echo "On the Windows PC, in this repo's folder, run in PowerShell (one line):"
+echo "On the Windows PC, in PowerShell (one line, no ZIP needed):"
+echo
+echo "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/windows/install.ps1))) -Server \"$server\" -Token $TOKEN -SshHost $ssh_host"
+echo
+echo "If you cloned the repo instead, run in its folder:"
 echo
 echo "  powershell -ExecutionPolicy Bypass -File .\\windows\\install.ps1 -Server \"$server\" -Token $TOKEN -SshHost $ssh_host"
 echo
 echo "-SshHost is what you'd type after 'ssh' to reach this machine (an ~/.ssh/config name works too)."
 echo "Keep the token private: it lets the pill list and close your agent sessions."
+if [ "$BIND" = 127.0.0.1 ]; then
+  echo
+  echo "Local pill (same machine, e.g. WSL): run  $TUI_CMD  here, or point the Windows pill at localhost."
+fi
+if [ -z "$orch_detected" ]; then
+  echo
+  echo "No local AI server detected. To add a Cloud Orchestrator toggle for a remote one, run:"
+  echo "    $ORCH_BIN configure --url http://<host>:<port> --orch <name>"
+fi

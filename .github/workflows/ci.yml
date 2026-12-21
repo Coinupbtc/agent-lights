@@ -18,9 +18,70 @@ jobs:
           python-version: "3.12"
       - name: Compile-check Python host and Hermes hooks
         run: python -m py_compile host/*.py host/agent-lights-open hermes/agent-lights/*.py
+      - name: Runtime smoke tests (proc_compat, cloud_orch_toggle, status_server, TUI)
+        run: |
+          python - <<'PY'
+          import ast, glob, json, os, subprocess, sys, tempfile, time
+          sys.path.insert(0, "host")
+          import proc_compat as pc, status_server, agent_lights_tui as tui
+          assert pc.is_alive(os.getpid())
+          assert any(p["pid"] == os.getpid() for p in pc.list_procs_snapshot())
+
+          # 1. Mocked macOS parity: list_procs_snapshot()['start'] == stat_proc()[3] and int(start) succeeds
+          orig_lin, orig_mac, orig_run = pc.IS_LINUX, pc.IS_MACOS, pc._run
+          try:
+              pc.IS_LINUX, pc.IS_MACOS = False, True
+              def fake_run(cmd, timeout=1.5):
+                  if "-axo" in cmd:
+                      return "  4242  1000   501 ttys001  S+   Mon Dec 21 03:22:05 2026 /usr/local/bin/codex\n"
+                  return "  1000 ttys001 Mon Dec 21 03:22:05 2026 codex\n"
+              pc._run = fake_run
+              snap = pc.list_procs_snapshot(comm_filter="codex")
+              assert len(snap) == 1
+              st_comm, st_ppid, st_tty, st_start = pc.stat_proc(4242)
+              assert snap[0]["start"] == st_start and int(st_start) > 0, (snap[0], st_start)
+          finally:
+              pc.IS_LINUX, pc.IS_MACOS, pc._run = orig_lin, orig_mac, orig_run
+
+          # 2. Python 3.9 annotation safety across all host/*.py and hermes/*.py
+          for p in glob.glob("host/*.py") + ["host/agent-lights-open"] + glob.glob("hermes/agent-lights/*.py"):
+              src = open(p, encoding="utf-8").read()
+              if " | None" in src or "None | " in src:
+                  assert "from __future__ import annotations" in src, f"Missing future annotations in {p}"
+
+          # 3. Pure-ASCII check on windows/AgentLights.ps1 (ignoring optional UTF-8 BOM at index 0)
+          ps1 = open("windows/AgentLights.ps1", encoding="utf-8-sig").read()
+          bad = [(i + 1, ch) for i, ln in enumerate(ps1.splitlines()) for ch in ln if ord(ch) > 127]
+          assert not bad, f"Non-ASCII in windows/AgentLights.ps1 (breaks PS 5.1): {bad[:5]}"
+
+          # 4. cloud_orch_toggle configure + dead-host timing budget + set 0
+          with tempfile.TemporaryDirectory() as td:
+              env = dict(os.environ,
+                         AGENT_LIGHTS_CLOUD_ORCH_CONFIG=os.path.join(td, "co.json"),
+                         AGENT_LIGHTS_CONFIG=os.path.join(td, "config.json"))
+              t0 = time.monotonic()
+              r = subprocess.run([sys.executable, "host/cloud_orch_toggle.py", "configure",
+                                  "--url", "http://127.0.0.1:1,http://127.0.0.1:2", "--orch", "Claude", "--spec", "Q4 32K"],
+                                 capture_output=True, text=True, env=env, check=True)
+              elapsed = time.monotonic() - t0
+              assert elapsed < 3.0, f"Dead-host probe too slow: {elapsed:.2f}s"
+              d = json.loads(r.stdout.strip().splitlines()[-1])
+              assert d["health"] == "down" and d["ready"] is False
+              cfg = json.load(open(os.path.join(td, "config.json")))
+              assert any(t.get("id") == "cloud-orch" for t in cfg.get("toggles", []))
+              r0 = subprocess.run([sys.executable, "host/cloud_orch_toggle.py", "set", "0"],
+                                  capture_output=True, text=True, env=env, check=True)
+              assert json.loads(r0.stdout.strip().splitlines()[-1])["on"] is False
+          scr = tui.render_screen({"rows": "", "sessions": [], "toggles": [
+              {"id": "cloud-orch", "label": "Cloud Orch", "name": "Cloud Orch", "on": True,
+               "ready": False, "health": "down", "model": "Qwen-7B", "spec": "Q4 32K", "level": 60, "step": 10}
+          ]}, 40, 12, plain=True)
+          assert "DOWN" in scr and all(len(ln) <= 40 for ln in scr.splitlines())
+          print("RUNTIME_SMOKE_OK")
+          PY
       - name: Syntax-check shell scripts
         run: |
-          for f in host/install.sh host/uninstall.sh; do
+          for f in install.sh host/install.sh host/uninstall.sh; do
             bash -n "$f"
           done
       - name: Parse-check PowerShell client scripts
@@ -34,4 +95,12 @@ jobs:
               exit 1
             }
             Write-Host "OK: $f"
+          }
+          # Verify install.ps1 guards $MyInvocation.MyCommand.Path before Split-Path for piped irm|iex
+          $inst = Get-Content -Raw "windows/install.ps1"
+          $pIdx = $inst.IndexOf('$piped = [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)')
+          $sIdx = $inst.IndexOf('Split-Path -Parent $MyInvocation.MyCommand.Path')
+          if ($pIdx -lt 0 -or $sIdx -lt 0 -or $pIdx -gt $sIdx) {
+            Write-Error "windows/install.ps1 must check `$piped before Split-Path"
+            exit 1
           }

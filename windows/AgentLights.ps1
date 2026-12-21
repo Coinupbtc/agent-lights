@@ -1,4 +1,4 @@
-# Agent Lights pill: always-on-top status dots for your AI agents - one dot per agent session running in a
+﻿# Agent Lights pill: always-on-top status dots for your AI agents - one dot per agent session running in a
 # terminal tab (Antigravity, Claude Code, Codex, Cursor, Grok, Hermes, ...), so two sessions = two dots.
 # The agent machine picks each agent's tag: its first letter, or two letters when two agents share one.
 # Left-click = bring up your terminal window (a normal local Windows Terminal with tabs) / click again
@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.20"
+$PillVersion = "2026.12.20b"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -90,7 +90,7 @@ public class UsageHit {
 }
 
 public class ToggleRow {
-    public string Id = "", Label = "", Name = "", Detail = "";
+    public string Id = "", Label = "", Name = "", Detail = "", Health = "ok", Model = "", Spec = "";
     public bool On = false, Ready = false;
     public int Level = -1, Step = 0, Standard = -1, Max = 100, Min = 0;
 }
@@ -530,6 +530,7 @@ public class AgentLightsPill : Form {
     System.Windows.Forms.Timer adoptTimer = new System.Windows.Forms.Timer();
     Font labelFont = new Font("Segoe UI", 8f, FontStyle.Bold);
     Font microFont = new Font("Segoe UI", 6.8f, FontStyle.Bold);
+    Font specFont = new Font("Segoe UI", 5.6f, FontStyle.Regular);
     int fontScale = 100;
     IntPtr term = IntPtr.Zero;               // the terminal window this pill shows / hides / tints / scales
     IntPtr app = IntPtr.Zero;                // the window you were in (game, movie...): it gets the keyboard back
@@ -582,10 +583,13 @@ public class AgentLightsPill : Form {
         fontScale = pillScale;
         Font old = labelFont;
         Font oldM = microFont;
+        Font oldS = specFont;
         labelFont = new Font("Segoe UI", (float)(8.0 * pillScale / 100.0), FontStyle.Bold);
         microFont = new Font("Segoe UI", (float)(6.8 * pillScale / 100.0), FontStyle.Bold);
+        specFont = new Font("Segoe UI", (float)(5.6 * pillScale / 100.0), FontStyle.Regular);
         try { if (old != null) old.Dispose(); } catch { }
         try { if (oldM != null) oldM.Dispose(); } catch { }
+        try { if (oldS != null) oldS.Dispose(); } catch { }
     }
 
     int TagW(string tag) {
@@ -821,6 +825,7 @@ public class AgentLightsPill : Form {
         try { if (glowSprite != null) { glowSprite.Dispose(); glowSprite = null; } } catch { }
         try { if (labelFont != null) labelFont.Dispose(); } catch { }
         try { if (microFont != null) microFont.Dispose(); } catch { }
+        try { if (specFont != null) specFont.Dispose(); } catch { }
         base.OnFormClosed(e);
     }
 
@@ -1009,7 +1014,7 @@ public class AgentLightsPill : Form {
         return w;
     }
     static ToggleRow[] ParseToggles(string s) {
-        // id TAB label TAB name TAB on(1/0) TAB ready(1/0) TAB detail [TAB level TAB step TAB standard [TAB max TAB min]]
+        // id TAB label TAB name TAB on(1/0) TAB ready(1/0) TAB detail [TAB level TAB step TAB standard [TAB max TAB min [TAB health TAB model TAB spec]]]
         List<ToggleRow> l = new List<ToggleRow>();
         foreach (string line in s.Split('\n')) {
             if (line.Length == 0) continue;
@@ -1024,15 +1029,51 @@ public class AgentLightsPill : Form {
             if (f.Length >= 9 && f[8].Length > 0 && int.TryParse(f[8], out v)) tg.Standard = Clamp(v, 0, 100);
             if (f.Length >= 10 && f[9].Length > 0 && int.TryParse(f[9], out v)) tg.Max = Clamp(v, 10, 100);
             if (f.Length >= 11 && f[10].Length > 0 && int.TryParse(f[10], out v)) tg.Min = Clamp(v, 0, tg.Max);
+            if (f.Length >= 12 && f[11].Length > 0) tg.Health = f[11].Trim().ToLowerInvariant();
+            else tg.Health = tg.Ready ? "ok" : (tg.On ? "down" : "ok");
+            if (f.Length >= 13) tg.Model = f[12].Trim();
+            if (f.Length >= 14) tg.Spec = f[13].Trim();
             l.Add(tg);
         }
         return l.ToArray();
+    }
+    static int ToggleAlertState(ToggleRow tg) {
+        if (tg == null || !tg.On) return 0;
+        string h = (tg.Health ?? "").ToLowerInvariant();
+        if (h == "down") return 2;
+        if (h == "partial" || h == "degraded" || h == "warming") return 1;
+        return tg.Ready ? 0 : 2;
+    }
+    bool HasToggleAlert() {
+        foreach (ToggleRow tg in CurrentToggles()) {
+            if (ToggleAlertState(tg) > 0) return true;
+        }
+        return false;
     }
     static string ToggleChipText(ToggleRow tg) {
         if (tg.Step > 0 && tg.Level >= 0) {
             return tg.Label + " " + (tg.On ? (tg.Level + "%") : "OFF");
         }
         return tg.Label;
+    }
+    static string ToggleSubText(ToggleRow tg) {
+        if (tg == null) return "";
+        int alert = ToggleAlertState(tg);
+        if (alert == 2) return "LOCAL AI DOWN";
+        if (alert == 1) return "LOCAL AI PARTIAL";
+        string h = (tg.Health ?? "").ToLowerInvariant();
+        if (!tg.On && (h == "down" || h == "partial")) {
+            return h == "down" ? "LOCAL AI DOWN" : "LOCAL AI PARTIAL";
+        }
+        string m = (tg.Model ?? "").Trim();
+        string sp = (tg.Spec ?? "").Trim();
+        if (m.Length > 0 && sp.Length > 0) {
+            string both = m + " \u00B7 " + sp;
+            return both.Length > 26 ? both.Substring(0, 26) : both;
+        }
+        if (m.Length > 0) return m.Length > 24 ? m.Substring(0, 24) : m;
+        if (sp.Length > 0) return sp.Length > 24 ? sp.Substring(0, 24) : sp;
+        return "";
     }
     ToggleRow[] CurrentToggles() {
         if (!reachable || !showToggles) return new ToggleRow[0];
@@ -1042,9 +1083,17 @@ public class AgentLightsPill : Form {
     int ToggleSlotW(ToggleRow tg) {
         SyncFont();
         string txt = ToggleChipText(tg);
+        string sub = ToggleSubText(tg);
         int lblW = TextRenderer.MeasureText(txt, microFont, Size.Empty, TextFormatFlags.NoPadding).Width;
-        int extra = (tg.Step > 0 && tg.Level >= 0) ? Sc(32) : Sc(28);
-        return Math.Max(Sc(48), lblW + extra);
+        if (raveMode && sub.Length > 0) {
+            int subW = TextRenderer.MeasureText(sub, specFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            if (subW > lblW) lblW = subW;
+        } else if (!raveMode && sub.Length > 0) {
+            string inline = txt + " \u00B7 " + (sub.Length > 16 ? sub.Substring(0, 16) : sub);
+            lblW = TextRenderer.MeasureText(inline, microFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+        }
+        int extra = (tg.Step > 0 && tg.Level >= 0) ? Sc(40) : Sc(34);
+        return Math.Max(Sc(56), lblW + extra);
     }
     static string Offline(string ds) {
         // can't reach the agent machine: one grey ring per agent we last saw
@@ -1355,6 +1404,7 @@ public class AgentLightsPill : Form {
             if (r.Color == "red") return true;
             if (raveMode && (r.Color == "yellow" || r.Color == "green" || r.Color == "subagent")) return true;
         }
+        if (HasToggleAlert()) return true;
         if (raveMode) {
             foreach (UsageRow u in CurrentUsage()) {
                 if ((u.FivePct >= 0 && u.FivePct <= 15) || (u.WeekPct >= 0 && u.WeekPct <= 15)) return true;
@@ -1663,9 +1713,25 @@ public class AgentLightsPill : Form {
                         }
                         title = tg.Name ?? "";
                         bool hasLvl = (tg.Step > 0 && tg.Level >= 0);
-                        badge = hasLvl ? (tg.On ? (tg.Level + "%") : "OFF") : (tg.On ? "ON" : "OFF");
-                        accent = ToggleAccentColor(tg, lightBg);
+                        int alertSt = ToggleAlertState(tg);
+                        badge = alertSt == 2 ? "AI DOWN"
+                            : (alertSt == 1 ? "PARTIAL"
+                            : (hasLvl ? (tg.On ? (tg.Level + "%") : "OFF") : (tg.On ? "ON" : "OFF")));
+                        accent = alertSt > 0 ? Color.FromArgb(255, 255, 36, 68) : ToggleAccentColor(tg, lightBg);
                         showDot = true;
+                        if (alertSt > 0) {
+                            string alertMsg = alertSt == 2
+                                ? "ALERT: Local AI is DOWN \u2014 requests cannot offload"
+                                : "ALERT: Local AI is PARTIAL / DEGRADED";
+                            lines.Add(new HudLine(Color.FromArgb(255, 255, 42, 72), alertMsg, -1));
+                        }
+                        if ((tg.Model ?? "").Length > 0 || (tg.Spec ?? "").Length > 0) {
+                            string ms = (tg.Model ?? "").Trim();
+                            if ((tg.Spec ?? "").Trim().Length > 0) {
+                                ms = ms.Length > 0 ? (ms + "  \u00B7  " + tg.Spec.Trim()) : tg.Spec.Trim();
+                            }
+                            lines.Add(new HudLine(Color.Empty, "Local AI: " + ms, -1));
+                        }
                         if (hasLvl) {
                             string lvlNote = tg.On
                                 ? ("Offload level: " + tg.Level + "%" + (tg.Standard >= 0 ? ("  (standard: " + tg.Standard + "%)") : ""))
@@ -1727,19 +1793,36 @@ public class AgentLightsPill : Form {
                 footer = "Shift+Click: open  |  Mid-Click: close  |  Right-click: menu";
             } else {
                 // Pill overview card
+                int worstAlert = 0;
+                foreach (ToggleRow tg in CurrentToggles()) {
+                    int ast = ToggleAlertState(tg);
+                    if (ast > 0) {
+                        if (ast > worstAlert) worstAlert = ast;
+                        string al = (tg.Name ?? tg.Label ?? "Local AI") + ": " + (ast == 2 ? "LOCAL AI DOWN" : "LOCAL AI PARTIAL");
+                        lines.Add(new HudLine(Color.FromArgb(255, 255, 42, 72), al, -1));
+                    }
+                }
                 int liveCount = 0;
+                int shownSessions = 0;
                 if (cur != null) {
                     for (int i = 0; i < cur.Length; i++) {
                         if (cur[i].Id.Length == 0) continue;
                         liveCount++;
-                        if (lines.Count < 8) {
+                        if (shownSessions < 8) {
                             lines.Add(new HudLine(StateAccentColor(cur[i].Color), (cur[i].Label ?? "") + "  " + (cur[i].Text ?? ""), -1));
+                            shownSessions++;
                         }
                     }
                 }
-                if (liveCount > 8) lines.Add(new HudLine(Color.Empty, "+" + (liveCount - 8) + " more sessions...", -1));
+                if (liveCount > shownSessions) lines.Add(new HudLine(Color.Empty, "+" + (liveCount - shownSessions) + " more sessions...", -1));
                 if (lines.Count == 0) lines.Add(new HudLine(Color.Empty, "No active agent sessions", -1));
-                badge = liveCount + (liveCount == 1 ? " AGENT" : " AGENTS");
+                if (worstAlert > 0) {
+                    badge = worstAlert == 2 ? "AI DOWN" : "AI PARTIAL";
+                    accent = Color.FromArgb(255, 255, 36, 68);
+                    showDot = true;
+                } else {
+                    badge = liveCount + (liveCount == 1 ? " AGENT" : " AGENTS");
+                }
                 footer = "Click: terminal  |  Ctrl/Shift+Wheel: opacity/scale  |  Right-click: menu";
             }
 
@@ -1786,6 +1869,7 @@ public class AgentLightsPill : Form {
             for (int ri = 0; ri < cur.Length; ri++) {
                 if (cur[ri].Color == "red" && !IsClosing(cur[ri].Id)) { hasRedNow = true; break; }
             }
+            if (!hasRedNow && HasToggleAlert()) hasRedNow = true;
             foreach (UsageRow u in CurrentUsage()) {
                 if ((u.FivePct >= 0 && u.FivePct <= 15) || (u.WeekPct >= 0 && u.WeekPct <= 15)) { hasLowBatt = true; break; }
             }
@@ -1858,7 +1942,7 @@ public class AgentLightsPill : Form {
 
     Color ToggleAccentColor(ToggleRow tg, bool lightBg) {
         if (!tg.On) return lightBg ? Color.FromArgb(255, 120, 126, 138) : Color.FromArgb(255, 118, 122, 138);
-        if (!tg.Ready) return Color.FromArgb(255, 255, 198, 36);
+        if (ToggleAlertState(tg) > 0) return Color.FromArgb(255, 255, 34, 66);
         if (!raveMode) return Color.FromArgb(255, 60, 220, 95);
         if (tg.Step > 0 && tg.Level >= 0) {
             int top = Math.Max(10, tg.Max);
@@ -1870,27 +1954,46 @@ public class AgentLightsPill : Form {
         return Color.FromArgb(255, 0, 238, 255);
     }
 
-    void DrawToggleChip(Graphics g, int x, int h, int w, ToggleRow tg, bool lightBg, bool hovered) {
+    void DrawToggleChip(Graphics g, int x, int h, int w, ToggleRow tg, bool lightBg, bool hovered, double redFlash) {
         bool busy = IsToggling(tg.Id);
-        int chipH = Math.Max(Sc(18), h - Sc(10));
+        int alertSt = ToggleAlertState(tg);
+        int chipH = Math.Max(Sc(18), h - Sc(raveMode ? 8 : 10));
         int chipY = (h - chipH) / 2;
         float radius = chipH / 2f;
 
-        Color accent = ToggleAccentColor(tg, lightBg);
+        Color accent = alertSt > 0
+            ? LerpColor(Color.FromArgb(140, 16, 32), Color.FromArgb(255, 32, 64), redFlash, 255)
+            : ToggleAccentColor(tg, lightBg);
 
         int a = busy ? 110 : 255;
-        Color chipFill = tg.On
-            ? (lightBg ? Color.FromArgb(busy ? 45 : 75, accent.R, accent.G, accent.B)
-                       : Color.FromArgb(busy ? 32 : 52, accent.R, accent.G, accent.B))
-            : (lightBg ? Color.FromArgb(40, 24, 28, 36) : Color.FromArgb(115, 10, 10, 16));
-        Color chipBorder = hovered
-            ? (lightBg ? Color.FromArgb(220, 24, 28, 36) : Color.FromArgb(240, 255, 255, 255))
-            : tg.On
-                ? Color.FromArgb(busy ? 110 : 210, accent.R, accent.G, accent.B)
-                : (lightBg ? Color.FromArgb(120, 90, 96, 110) : Color.FromArgb(115, 108, 112, 132));
+        Color chipFill;
+        Color chipBorder;
+        if (alertSt > 0) {
+            int fillAlpha = busy ? 45 : Clamp((int)(46 + 112 * redFlash), 0, 220);
+            int brdAlpha = busy ? 120 : Clamp((int)(135 + 120 * redFlash), 0, 255);
+            chipFill = Color.FromArgb(fillAlpha, 255, 22, 54);
+            chipBorder = hovered
+                ? (lightBg ? Color.FromArgb(220, 24, 28, 36) : Color.FromArgb(245, 255, 255, 255))
+                : Color.FromArgb(brdAlpha, 255, (int)(36 + 56 * redFlash), (int)(58 + 52 * redFlash));
+        } else {
+            chipFill = tg.On
+                ? (lightBg ? Color.FromArgb(busy ? 45 : 75, accent.R, accent.G, accent.B)
+                           : Color.FromArgb(busy ? 32 : 52, accent.R, accent.G, accent.B))
+                : (lightBg ? Color.FromArgb(40, 24, 28, 36) : Color.FromArgb(115, 10, 10, 16));
+            chipBorder = hovered
+                ? (lightBg ? Color.FromArgb(220, 24, 28, 36) : Color.FromArgb(240, 255, 255, 255))
+                : tg.On
+                    ? Color.FromArgb(busy ? 110 : 210, accent.R, accent.G, accent.B)
+                    : (lightBg ? Color.FromArgb(120, 90, 96, 110) : Color.FromArgb(115, 108, 112, 132));
+        }
 
+        if (raveMode && alertSt > 0 && !busy) {
+            using (Pen glowPen = new Pen(Color.FromArgb(Clamp((int)(25 + 125 * redFlash), 0, 200), 255, 18, 52), 3.0f)) {
+                DrawRoundedRect(g, glowPen, null, x, chipY, w, chipH, radius);
+            }
+        }
         using (SolidBrush fb = new SolidBrush(chipFill))
-        using (Pen bp = new Pen(chipBorder, hovered ? 1.4f : 1.1f)) {
+        using (Pen bp = new Pen(chipBorder, hovered ? 1.4f : (alertSt > 0 ? 1.5f : 1.1f))) {
             DrawRoundedRect(g, bp, fb, x, chipY, w, chipH, radius);
         }
 
@@ -1898,17 +2001,49 @@ public class AgentLightsPill : Form {
         int padL = Sc(6);
         int ctrlW = hasLevel ? Sc(20) : Sc(16);
         int ctrlX = x + w - ctrlW - Sc(6);
+        int textW = Math.Max(8, ctrlX - x - padL);
+        string mainTxt = ToggleChipText(tg);
+        string subTxt = ToggleSubText(tg);
 
-        // Label on left side of chip
-        Color lblCol = tg.On
-            ? (lightBg ? Color.FromArgb(a, 16, 24, 34) : Color.FromArgb(a, 232, 252, 255))
-            : (lightBg ? Color.FromArgb(a, 78, 84, 96) : Color.FromArgb(a, 152, 156, 172));
+        Color lblCol;
+        if (alertSt > 0) {
+            lblCol = LerpColor(Color.FromArgb(255, 210, 215), Color.FromArgb(255, 255, 255), redFlash, a);
+        } else {
+            lblCol = tg.On
+                ? (lightBg ? Color.FromArgb(a, 16, 24, 34) : Color.FromArgb(a, 232, 252, 255))
+                : (lightBg ? Color.FromArgb(a, 78, 84, 96) : Color.FromArgb(a, 152, 156, 172));
+        }
         using (StringFormat sf = new StringFormat()) {
             sf.Alignment = StringAlignment.Near;
             sf.LineAlignment = StringAlignment.Center;
             sf.FormatFlags = StringFormatFlags.NoWrap;
-            using (SolidBrush lb = new SolidBrush(lblCol)) {
-                g.DrawString(ToggleChipText(tg), microFont, lb, new RectangleF(x + padL - 1f, chipY, Math.Max(8, ctrlX - x - padL), chipH + 0.5f), sf);
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            if (raveMode && subTxt.Length > 0) {
+                float topH = chipH * 0.54f;
+                float botH = chipH - topH;
+                using (SolidBrush lb = new SolidBrush(lblCol)) {
+                    g.DrawString(mainTxt, microFont, lb, new RectangleF(x + padL - 1f, chipY + 0.5f, textW, topH), sf);
+                }
+                Color subCol;
+                if (alertSt > 0) {
+                    subCol = LerpColor(Color.FromArgb(255, 130, 145), Color.FromArgb(255, 235, 238), redFlash, a);
+                } else if (!tg.On && ((tg.Health ?? "") == "down" || (tg.Health ?? "") == "partial")) {
+                    subCol = Color.FromArgb(a, 255, 118, 136);
+                } else {
+                    subCol = tg.On
+                        ? (lightBg ? Color.FromArgb(a, 40, 72, 92) : Color.FromArgb(a, 154, 224, 245))
+                        : (lightBg ? Color.FromArgb(a, 98, 104, 116) : Color.FromArgb(a, 128, 134, 150));
+                }
+                using (SolidBrush sb = new SolidBrush(subCol)) {
+                    g.DrawString(subTxt, specFont, sb, new RectangleF(x + padL - 1f, chipY + topH - 1.0f, textW, botH + 1.0f), sf);
+                }
+            } else {
+                string drawTxt = (!raveMode && subTxt.Length > 0)
+                    ? (mainTxt + " \u00B7 " + (subTxt.Length > 16 ? subTxt.Substring(0, 16) : subTxt))
+                    : mainTxt;
+                using (SolidBrush lb = new SolidBrush(lblCol)) {
+                    g.DrawString(drawTxt, microFont, lb, new RectangleF(x + padL - 1f, chipY, textW, chipH + 0.5f), sf);
+                }
             }
         }
 
@@ -2157,6 +2292,7 @@ public class AgentLightsPill : Form {
             for (int ri = 0; ri < cur.Length; ri++) {
                 if (cur[ri].Color == "red" && !IsClosing(cur[ri].Id)) { hasRed = true; break; }
             }
+            if (!hasRed && HasToggleAlert()) hasRed = true;
         }
 
         using (Bitmap bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb)) {
@@ -2564,7 +2700,7 @@ public class AgentLightsPill : Form {
                         if (ti > 0) x += Sc(6);
                         ToggleRow tg = tlist[ti];
                         int tw = ToggleSlotW(tg);
-                        DrawToggleChip(g, x, Height, tw, tg, lightBg, tg.Id == hoverToggleId);
+                        DrawToggleChip(g, x, Height, tw, tg, lightBg, tg.Id == hoverToggleId, redFlash);
                         ToggleHit th = new ToggleHit();
                         th.Rect = new Rectangle(x, Sc(3), tw, Math.Max(1, Height - Sc(6)));
                         th.Row = tg;

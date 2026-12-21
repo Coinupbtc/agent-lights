@@ -33,6 +33,17 @@ def _self_proc(platform: str) -> dict:
         return {"pid": os.getpid(), "start": rest[19],
                 "term": int(rest[4]) != 0 and (platform or "cli") == "cli"}
     except Exception:
+        pass
+    try:
+        import sys
+        host_dir = os.path.normpath(os.path.join(os.path.realpath(__file__), "..", "..", "..", "host"))
+        if os.path.isdir(host_dir) and host_dir not in sys.path:
+            sys.path.insert(0, host_dir)
+        import proc_compat as _pc
+        _comm, _ppid, tty, start = _pc.stat_proc(os.getpid())
+        return {"pid": os.getpid(), "start": start,
+                "term": tty != 0 and (platform or "cli") == "cli"}
+    except Exception:
         return {}
 
 

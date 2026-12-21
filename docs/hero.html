@@ -381,14 +381,29 @@
       inset 0 0 14px rgba(0,238,255,0.18);
     flex-shrink: 0;
   }
+  .orch-text-col {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    line-height: 1.08;
+  }
   .orch-text {
     font-family: "JetBrains Mono", Consolas, monospace;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 700;
     color: #DCF8FF;
     letter-spacing: 0.3px;
     white-space: nowrap;
     text-shadow: 0 0 8px rgba(0,238,255,0.5);
+  }
+  .orch-spec {
+    font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: #9EE8FA;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+    opacity: 0.92;
   }
   .eq {
     display: flex;
@@ -1034,7 +1049,7 @@
   <div class="header">
     <div class="eyebrow">Windows Always-On-Top Overlay · Rave Neon UI</div>
     <h1>Agent <span class="grad">Lights</span></h1>
-    <div class="sub">Watch a movie, play a game, or browse while AI coding agents run on Linux. See live status, quota batteries, and local offload levels at a glance.</div>
+    <div class="sub">Watch a movie, play a game, or browse while AI coding agents run on Linux, macOS, or WSL. See live status, quota batteries, and local offload levels at a glance.</div>
   </div>
 
   <!-- HERO CLOSE-UP -->
@@ -1104,7 +1119,10 @@
 
           <!-- Cloud Orch chip -->
           <div class="orch-chip">
-            <span class="orch-text">Cloud Orch 60%</span>
+            <span class="orch-text-col">
+              <span class="orch-text">Cloud Orch 60%</span>
+              <span class="orch-spec">Qwen3-32B · Q4 128K</span>
+            </span>
             <span class="eq">
               <span class="b1"></span>
               <span class="b2"></span>
@@ -1319,7 +1337,7 @@
                   <span class="m4"></span>
                   <span class="m5"></span>
                 </span>
-                <span><span class="orch-strong">Cloud Orch: 60%</span> Standard · Wheel ±10% · Right-click presets</span>
+                <span><span class="orch-strong">Cloud Orch: 60%</span> · Qwen3-32B (Q4 128K) · Red alert if down</span>
               </div>
             </div>
 

@@ -6,6 +6,8 @@ to this script's stdin. It saves remaining % and reset timestamps to
 ~/.local/state/agent-lights/usage-claude.json and prints a compact status line for Claude's TUI.
 Never fails or blocks Claude Code.
 """
+from __future__ import annotations
+
 import json
 import os
 import sys

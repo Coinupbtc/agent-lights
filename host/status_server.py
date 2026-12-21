@@ -35,6 +35,8 @@ mode 600); the pill reads its copy from %APPDATA%\\AgentLights\\config.json. /he
 Env: AGENT_LIGHTS_PORT (8777), AGENT_LIGHTS_BIND (0.0.0.0; 127.0.0.1 = same machine / ssh tunnel only),
 AGENT_LIGHTS_STATE_DIR (~/.local/state/agent-lights/sessions), AGENT_LIGHTS_TOKEN_FILE, AGENT_LIGHTS_CONFIG.
 """
+from __future__ import annotations
+
 import glob
 import hmac
 import ipaddress
@@ -51,6 +53,11 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+_HOST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HOST_DIR not in sys.path:
+    sys.path.insert(0, _HOST_DIR)
+import proc_compat as _pc
 
 STATE_DIR = os.environ.get("AGENT_LIGHTS_STATE_DIR") or os.path.expanduser("~/.local/state/agent-lights/sessions")
 STATE_ROOT = os.path.dirname(STATE_DIR.rstrip("/"))
@@ -89,8 +96,8 @@ PLACEHOLDER_RE = re.compile(r"^[a-z0-9_.]+-p\d+\.json$")
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fc00::/7",
                  "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
-CLK_TCK = os.sysconf("SC_CLK_TCK")
-MY_UID = os.getuid()
+CLK_TCK = _pc.clk_tck()
+MY_UID = _pc.my_uid()
 _cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0}
 _toggle_lock = threading.Lock()
 _toggle_refresh_lock = threading.Lock()
@@ -222,12 +229,8 @@ def _ago(s: int) -> str:
 
 
 def _stat(pid: int):
-    """-> (comm, ppid, tty_nr, starttime) from /proc/<pid>/stat."""
-    with open(f"/proc/{pid}/stat") as f:
-        s = f.read()
-    comm = s[s.index("(") + 1:s.rindex(")")]
-    rest = s[s.rindex(")") + 2:].split()
-    return comm, int(rest[1]), int(rest[4]), rest[19]
+    """-> (comm, ppid, tty_nr, starttime) cross-platform via proc_compat."""
+    return _pc.stat_proc(pid)
 
 
 def _alive(rec: dict):
@@ -235,30 +238,16 @@ def _alive(rec: dict):
     pid = rec.get("pid")
     if not pid:
         return None
-    try:
-        return _stat(int(pid))[3] == str(rec.get("start")) and not _zombie(int(pid))
-    except Exception:
-        return False
+    return _pc.is_alive(int(pid), str(rec.get("start") or ""))
 
 
 def _zombie(pid: int) -> bool:
     """Exited, but its parent hasn't collected it yet (tmux can leave a closed pane's agent like this)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] in ("Z", "X")
-    except OSError:
-        return True
+    return _pc.is_zombie(pid)
 
 
 def _boot_time() -> float:
-    try:
-        with open("/proc/stat") as f:
-            for line in f:
-                if line.startswith("btime "):
-                    return float(line.split()[1])
-    except OSError:
-        pass
-    return 0.0
+    return _pc.boot_time()
 
 
 BOOT = _boot_time()
@@ -288,11 +277,7 @@ def _tmux_panes() -> dict:
 
 
 def _argv(pid: int) -> list:
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
-    except OSError:
-        return []
+    return _pc.argv(pid)
 
 
 def _dedicated_wrapper(pid: int, comm: str) -> bool:
@@ -332,7 +317,7 @@ def _tab(rec: dict) -> dict:
         if comm.startswith("sshd"):
             since = ""
             try:
-                start = float(_stat(child)[3]) / CLK_TCK + BOOT if child else 0
+                start = _pc.proc_start_epoch(child, _stat(child)[3]) if child else None
                 since = time.strftime("%b %d %H:%M", time.localtime(start)) if start else ""
             except Exception:
                 pass
@@ -425,10 +410,8 @@ def _background(pid: int) -> bool:
     for _ in range(8):
         if pid <= 1:
             return False
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read()
-        except OSError:
+        cmd = "\0".join(_argv(pid)).encode("utf-8", "replace")
+        if not cmd:
             return False
         if b"bg-pty-host" in cmd or b"bg-spare" in cmd or b"daemon\0run" in cmd:
             return True
@@ -441,17 +424,9 @@ def _background(pid: int) -> bool:
 
 def _agy_presence_id(pid: int) -> str:
     """Open presence/<conversationId>.lock fd on an agy process, or '' if still at welcome screen."""
-    try:
-        fd_dir = f"/proc/{pid}/fd"
-        for name in os.listdir(fd_dir):
-            try:
-                target = os.readlink(os.path.join(fd_dir, name))
-            except OSError:
-                continue
-            if target.endswith(".lock") and "/presence/" in target:
-                return os.path.basename(target)[:-5]
-    except OSError:
-        pass
+    for target in _pc.proc_fd_targets(pid):
+        if target.endswith(".lock") and "/presence/" in target:
+            return os.path.basename(target)[:-5]
     return ""
 
 
@@ -463,23 +438,11 @@ def _discover_agy(now: float, tracked_procs: set) -> bool:
         return False
     _cache["agy_t"] = now
     added = False
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return False
-    for name in entries:
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            if os.stat(f"/proc/{pid}").st_uid != MY_UID:
-                continue
-            comm, _ppid, tty, start = _stat(pid)
-        except Exception:
-            continue
-        if comm != "agy" or tty == 0 or (pid, start) in tracked_procs:
-            continue
-        if _zombie(pid):
+    for info in _pc.list_procs_snapshot(comm_filter="agy", uid_filter=MY_UID):
+        pid = info["pid"]
+        tty = info["tty"]
+        start = info["start"]
+        if tty == 0 or (pid, start) in tracked_procs or info["zombie"]:
             continue
         argv = _argv(pid)
         if any(a in ("-p", "--print", "--prompt", "acp", "remote-control")
@@ -491,11 +454,9 @@ def _discover_agy(now: float, tracked_procs: set) -> bool:
         sid = sid.replace("/", "_")[:80]
         fname = f"antigravity-{sid}.json"
         path = os.path.join(STATE_DIR, fname)
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = ""
-        first_ts = float(start) / CLK_TCK + BOOT if BOOT else now
+        cwd = _pc.proc_cwd(pid)
+        start_ep = _pc.proc_start_epoch(pid, start)
+        first_ts = start_ep if start_ep else now
         rec = {
             "agent": "antigravity",
             "state": "done",
@@ -1018,7 +979,9 @@ def _run_toggle_cmd(cmd: str, action: str, timeout: float = 10.0) -> dict | None
         if r.returncode != 0 or not r.stdout.strip():
             return None
         data = json.loads(r.stdout.strip().splitlines()[-1])
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict) or ("error" in data and "on" not in data):
+            return None
+        return data
     except Exception:
         return None
 
@@ -1032,6 +995,19 @@ def _opt_int(val, default: int, lo: int = -1, hi: int = 100) -> int:
         return default
 
 
+def _norm_health(st: dict, is_on: bool, ready: bool) -> str:
+    h = str(st.get("health") or "").strip().lower()
+    if h in ("ok", "partial", "down"):
+        return h
+    if h in ("degraded", "warming", "loading", "standby"):
+        return "partial"
+    if h in ("offline", "error", "unhealthy", "dead"):
+        return "down"
+    if ready:
+        return "ok"
+    return "down" if is_on else "ok"
+
+
 def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, list]:
     specs = _toggle_specs(cfg)
     if not specs:
@@ -1043,23 +1019,44 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
         with _toggle_lock:
             if not force and (time.time() - _toggle_cache["ts"]) < TOGGLE_POLL_S and len(_toggle_cache["entries"]) == len(specs):
                 return list(_toggle_cache["entries"]), list(_toggle_cache["rows"])
+        prev_by_id = {e["id"]: e for e in _toggle_cache.get("entries") or [] if isinstance(e, dict) and e.get("id")}
         entries, rows = [], []
         for sp in specs:
-            st = _run_toggle_cmd(sp["cmd"], "status", timeout=3.0) or {}
-            is_on = bool(st.get("on", False))
-            ready = bool(st.get("ready", is_on))
-            detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
-            level = _opt_int(st.get("level"), -1, -1, 100)
-            step = _opt_int(st.get("step"), 0, 0, 50)
-            standard = _opt_int(st.get("standard"), -1, -1, 100)
-            max_lv = _opt_int(st.get("max"), -1, -1, 100)
-            min_lv = _opt_int(st.get("min"), -1, -1, 100)
+            st = _run_toggle_cmd(sp["cmd"], "status", timeout=4.5)
+            if st is None:
+                prev = prev_by_id.get(sp["id"]) or {}
+                is_on = bool(prev.get("on", True))
+                ready = False
+                health = "down"
+                model = _clean(str(prev.get("model") or ""))[:28]
+                spec = _clean(str(prev.get("spec") or ""))[:28]
+                detail = "Local AI probe timed out or failed"
+                level = _opt_int(prev.get("level"), -1, -1, 100)
+                step = _opt_int(prev.get("step"), 0, 0, 50)
+                standard = _opt_int(prev.get("standard"), -1, -1, 100)
+                max_lv = _opt_int(prev.get("max"), -1, -1, 100)
+                min_lv = _opt_int(prev.get("min"), -1, -1, 100)
+            else:
+                is_on = bool(st.get("on", False))
+                ready = bool(st.get("ready", is_on))
+                health = _norm_health(st, is_on, ready)
+                model = _clean(str(st.get("model") or st.get("active_model") or ""))[:28]
+                spec = _clean(str(st.get("spec") or ""))[:28]
+                detail = _clean(str(st.get("detail") or ("ON" if is_on else "OFF")))
+                level = _opt_int(st.get("level"), -1, -1, 100)
+                step = _opt_int(st.get("step"), 0, 0, 50)
+                standard = _opt_int(st.get("standard"), -1, -1, 100)
+                max_lv = _opt_int(st.get("max"), -1, -1, 100)
+                min_lv = _opt_int(st.get("min"), -1, -1, 100)
             entry = {
                 "id": sp["id"],
                 "label": sp["label"],
                 "name": sp["name"],
                 "on": is_on,
                 "ready": ready,
+                "health": health,
+                "model": model,
+                "spec": spec,
                 "detail": detail,
             }
             if level >= 0:
@@ -1085,6 +1082,9 @@ def _build_toggles(cfg: dict, now: float, force: bool = False) -> tuple[list, li
                 str(standard) if standard >= 0 else "",
                 str(max_lv) if max_lv > 0 else "",
                 str(min_lv) if min_lv >= 0 else "",
+                health,
+                model,
+                spec,
             ]))
         with _toggle_lock:
             _toggle_cache["ts"] = time.time()
@@ -1114,14 +1114,22 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
     standard = _opt_int(res.get("standard"), -1, -1, 100)
     max_lv = _opt_int(res.get("max"), -1, -1, 100)
     min_lv = _opt_int(res.get("min"), -1, -1, 100)
-    print(f"toggle {tid} ({action}) -> on={res.get('on')} ready={res.get('ready')} level={level}", file=sys.stderr, flush=True)
+    is_on = bool(res.get("on", False))
+    ready = bool(res.get("ready", is_on))
+    health = _norm_health(res, is_on, ready)
+    model = _clean(str(res.get("model") or res.get("active_model") or ""))[:28]
+    spec = _clean(str(res.get("spec") or ""))[:28]
+    print(f"toggle {tid} ({action}) -> on={is_on} ready={ready} health={health} level={level}", file=sys.stderr, flush=True)
     out = {
         "ok": True,
         "id": tid,
         "label": match["label"],
         "name": match["name"],
-        "on": bool(res.get("on", False)),
-        "ready": bool(res.get("ready", bool(res.get("on", False)))),
+        "on": is_on,
+        "ready": ready,
+        "health": health,
+        "model": model,
+        "spec": spec,
         "detail": str(res.get("detail") or ""),
     }
     if level >= 0:
@@ -1200,7 +1208,15 @@ def snapshot() -> dict:
     if toggle_entries:
         lines.append("")
         for tg in toggle_entries:
-            lines.append(f"{tg['name']}: {'ON' if tg['on'] else 'OFF'}" + (f" ({tg['detail']})" if tg["detail"] else ""))
+            h = tg.get("health", "ok")
+            state_tag = "ON" if tg["on"] else "OFF"
+            if tg["on"] and h == "down":
+                state_tag = "LOCAL AI DOWN"
+            elif tg["on"] and h == "partial":
+                state_tag = "LOCAL AI PARTIAL"
+            ms = " ".join(x for x in (tg.get("model"), tg.get("spec")) if x)
+            ms_part = f" [{ms}]" if ms else ""
+            lines.append(f"{tg['name']}: {state_tag}{ms_part}" + (f" ({tg['detail']})" if tg["detail"] else ""))
     worst = max(lights.values(), key=RANK.get) if lights else "off"
     tip = "\n".join(lines).replace('"', "'")
     for s in sessions:

@@ -52,17 +52,55 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
 Background agents, cron jobs, headless runs (`claude -p`, `codex exec`) and the Codex or Cursor desktop apps never
 get a dot. Only sessions in a terminal you're actually sitting in front of do.
 
+## Quick Install (one command)
+
+**Linux / macOS / WSL / Raspberry Pi** (the machine where your agents run):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/install.sh | bash
+```
+
+**Windows 10/11** (the pill — no ZIP download needed):
+
+```powershell
+irm https://raw.githubusercontent.com/Coinupbtc/agent-lights/main/windows/install.ps1 | iex
+```
+
+The host installer ends by printing one parameterized line to paste on Windows, with your address and token
+already filled in, e.g.:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Server 192.168.1.20 -Token <token> -SshHost you@192.168.1.20
+```
+
+Agents and pill on the **same PC** (WSL or Windows)? Use `-Local`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Local
+```
+
+**macOS / Linux / Mobile (Termius on iOS/Android):** run `lights` for the terminal UI, `lights --tmux-on` for the
+live `tmux` status bar, and `lights --bar-plain` to print a one-liner for your menu bar (SwiftBar on macOS,
+Waybar / Polybar on Linux).
+
+That's it. Prefer to review first? `git clone https://github.com/Coinupbtc/agent-lights.git` and run
+`bash host/install.sh` from the folder — the steps below explain what each part does.
+
 ## What you need
 
-- **Where the agents run:** Linux with Python 3. A server you ssh into, a desktop, or a VM all work.
-  `tmux` is optional; it powers Open, Reopen and the hollow rings.
+- **Where the agents run:** Linux, macOS or WSL with Python 3 (`host/proc_compat.py` reads Linux `/proc` directly
+  and falls back to `ps`/`lsof` on macOS; a Raspberry Pi or a tiny 8 GB laptop works as well as a multi-GPU
+  cluster). A server you ssh into, a desktop, or a VM all work. `tmux` is optional; it powers Open, Reopen and the
+  hollow rings.
 - **Where you watch:** Windows 10 or 11 with Windows Terminal. It's built into Windows 11; on Windows 10 get it from the Store.
-  The pill is plain Windows PowerShell 5.1, so there's nothing to install.
-- The two can be the same PC (agents in WSL). That should work but is untested so far: use `-Server localhost`.
+  The pill is plain Windows PowerShell 5.1, so there's nothing to install. On macOS/Linux the `lights` TUI and the
+  `tmux` bar cover the same job in any terminal, including Termius on a phone.
+- The two can be the same PC (agents in WSL, or Windows-native agents): use `-Local`. WSL is supported; a
+  Windows fallback path exists for hosts without WSL.
 
 ## Install
 
-**1. On the Linux machine** (where you run `agy` / `claude` / `codex` / `cursor` / `grok` / `hermes`):
+**1. On the agent machine** (where you run `agy` / `claude` / `codex` / `cursor` / `grok` / `hermes`):
 
 ```bash
 git clone https://github.com/Coinupbtc/agent-lights.git ~/agent-lights
@@ -71,13 +109,14 @@ bash ~/agent-lights/host/install.sh
 
 It hooks into whichever of Antigravity CLI, Claude Code, Codex, Cursor CLI, Grok CLI and Hermes you have. Every config it edits is
 backed up first, and your other hooks are left alone. Installed another agent later? Run it again. It also starts a
-small status server (`agent-lights.service`, port 8777), and ends by printing one line to paste on Windows, with
-your address and token filled in.
+small status server (`agent-lights.service` on Linux via systemd, a `launchd` LaunchAgent on macOS, port 8777), and
+ends by printing one line to paste on Windows, with your address and token filled in.
 
 **Codex:** the next time you start `codex`, it asks you to review the new hooks. Pick **Trust all and continue**.
 Codex runs no hook until you do.
 
-**2. On Windows**, download this repo (Code → Download ZIP, then unzip), open PowerShell in that folder, and paste the
+**2. On Windows**, either run the one-line `irm ... | iex` command from [Quick Install](#quick-install-one-command),
+or download this repo (Code → Download ZIP, then unzip), open PowerShell in that folder, and paste the
 line from step 1. It looks like this:
 
 ```powershell
@@ -124,11 +163,12 @@ like Termius — down to `40×12` with the keyboard open — with a persistent t
 
 CLI shortcuts: `lights --once`, `lights --bar`, `lights --tmux-on`, `lights --tmux-off`, plus one-shot toggle
 commands like `lights 70`, `lights off` and `lights on`. `--tmux-on` / `--tmux-off` add or remove the optional live
-`tmux` status bar.
+`tmux` status bar. `lights --bar-plain` prints a single plain-text status line for menu bars: point SwiftBar
+(macOS), Waybar or Polybar (Linux) at it and your desktop bar shows the same lights.
 
 ### Your own tags
 
-`~/.config/agent-lights/config.json` (on the Linux machine) lists the agents that get a slot on the pill, in order.
+`~/.config/agent-lights/config.json` (on the agent machine) lists the agents that get a slot on the pill, in order.
 Add `tags` to pick your own (one to three characters):
 
 ```json
@@ -158,6 +198,34 @@ Add a `toggles` list to `~/.config/agent-lights/config.json` to put 1-click on/o
 ```
 
 The command receives `status`, `on`, `off`, or `toggle` as `$1` and prints one JSON line such as `{"on": true, "ready": true, "detail": "Cloud Orch ON"}`.
+
+### Cloud Orch chip & Local AI health alerts
+
+Agent Lights ships a built-in, zero-dependency Cloud Orch toggle: `host/cloud_orch_toggle.py`, installed as
+`agent-lights-orch`. It auto-detects any local AI server on your machine or network — Ollama, LM Studio, vLLM,
+llama.cpp, TensorFold, Jan, MLX, or custom multi-node URLs — on any size hardware (an 8 GB laptop, a Mac Mini, a
+single GPU, or a multi-GPU cluster), and works with any Cloud Orchestrator (Antigravity, Claude Code, Codex,
+Cursor, Gemini CLI, Hermes, OpenCode, or your own).
+
+Configure it in one line:
+
+```bash
+agent-lights-orch configure --url http://localhost:8000 --orch claude --spec "EXL3 1M TP2"
+```
+
+It writes the `cloud-orch` toggle into your Agent Lights config for you. The toggle JSON accepts the optional
+fields `health` (`ok` / `partial` / `down`), `model` (the loaded model name) and `spec` (quantization, context
+length, tensor-parallel size, or any short spec string).
+
+**Live Model & Spec readout:** when your local AI answers, the Cloud Orch pill chip shows the model and spec right
+next to it — e.g. `GLM-5.3 · EXL3 1M TP2` or `Qwen-2.5-7B · Q4_K_M 32K` — and the same line appears in the Hover
+HUD, so you always know which model is actually serving your agents.
+
+**Blinking Red Local AI Outage Alert:** if your local AI goes down **partially** (e.g. 1 of 2 endpoints down, the
+server warming up or degraded, or the wrong standby model loaded) or **fully** (endpoint unreachable or 0 models
+loaded), both the Cloud Orch chip and the Agent Lights pill rim flash vivid red — the Zen auto-dim wakes instantly
+so you can't miss it — and the `lights` TUI and the `tmux` status bar highlight `AI-DOWN` (full outage) or
+`PARTIAL` (degraded) immediately.
 
 ### Any other agent
 
@@ -195,10 +263,15 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
 - **Esc:** Claude Code fires no hook when you interrupt it (older Codex neither), so the server reads the end of the
   transcript to turn a stuck yellow or red dot green.
 - A hook never blocks its agent: it prints nothing and always exits 0, even if this folder is deleted.
+- **`host/proc_compat.py`** makes session detection portable: it reads Linux `/proc` directly and falls back to
+  `ps`/`lsof` on macOS, so the same hooks work on both.
 - **`host/status_server.py`** (Python standard library only) drops a session the moment its process exits. It works
   out whether the session is in tmux (attached or not), a plain ssh tab or a desktop terminal, and serves `/status`.
 - **`host/agent_lights_tui.py`** is the stdlib-only terminal UI behind `lights` / `agent-lights-tui`, rendering the
   Hero Lights Bar and session list for phones and SSH terminals, and managing the optional `tmux` status bar.
+- **`host/cloud_orch_toggle.py`** is the zero-dependency Cloud Orch toggle behind `agent-lights-orch`: it probes
+  your local AI endpoints, reports `health` / `model` / `spec`, and drives the Cloud Orch chip and the red outage
+  alert.
 - **`windows/AgentLights.ps1`** is a WinForms pill compiled at launch by Windows PowerShell. It polls every 2 s, and
   tries each address you gave in order (e.g. Tailscale first, then LAN). Open writes a small `.cmd` that runs
   `ssh -t <host> ~/.local/bin/agent-lights-open <session>` in a new tab of its own Windows Terminal window.
@@ -206,7 +279,7 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
 
 ## If the pill looks wrong
 
-- **Is it checking in?** On the Linux machine:
+- **Is it checking in?** On the agent machine:
   `curl -s -H "X-Agent-Lights-Token: $(cat ~/.config/agent-lights/token)" localhost:8777/status | python3 -m json.tool | grep -A6 '"pills"'`
   lists every pill that polled in the last 24 h: its address, version, and whether its token was ok, wrong or
   not sent at all. Not listed = the pill isn't running or can't reach this machine.
@@ -216,16 +289,18 @@ python3 ~/agent-lights/host/status_hook.py --agent aider --state working     # a
 
 ## Uninstall
 
-- Linux: `bash ~/agent-lights/host/uninstall.sh`
+- Linux/macOS: `bash ~/agent-lights/host/uninstall.sh`
 - Windows: right-click the pill → Exit. Then delete `%LOCALAPPDATA%\AgentLights`, `%APPDATA%\AgentLights` and
   `Agent Lights` from the Startup folder (`shell:startup`).
 
 ## Not yet
 
-- A macOS menu-bar pill. The server side would work as is.
-- Agents running natively on Windows or macOS. The hooks read Linux `/proc`.
-- Built-in hooks for Gemini CLI, GitHub Copilot CLI and opencode (all have hook or plugin systems; use
-  [Any other agent](#any-other-agent) until then).
+- A native macOS menu-bar pill (a compiled Swift `.app`). Until then, the macOS menu bar works through SwiftBar
+  with `lights --bar-plain`; the server side works as is.
+- Agents running natively on Windows. The hooks read Linux `/proc` (macOS is covered via `ps`/`lsof`); a Windows
+  fallback exists but native Windows agents are untested.
+- Built-in hooks for Gemini CLI, GitHub Copilot CLI and opencode (all have hook or plugin systems; point them at
+  the generic [Any other agent](#any-other-agent) hook command until then).
 
 ## License
 

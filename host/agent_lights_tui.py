@@ -343,8 +343,8 @@ def parse_closed(data):
 
 
 def parse_status(data):
-    out = {"on": False, "ready": False, "level": 0, "name": "", "rules": "", "model": "", "slots": "",
-           "agents": [], "usage": "", "raw": data,
+    out = {"on": False, "ready": False, "health": "ok", "level": 0, "name": "", "rules": "",
+           "model": "", "spec": "", "slots": "", "agents": [], "usage": "", "raw": data,
            "has_toggle": False, "toggle_id": "", "toggle_label": "",
            "toggle_full_label": "", "has_level": False}
     toggles = data.get("toggles") or []
@@ -362,6 +362,13 @@ def parse_status(data):
         out["has_level"] = (t.get("level") is not None)
         out["on"] = bool(t.get("on"))
         out["ready"] = bool(t.get("ready"))
+        raw_h = str(t.get("health") or "").strip().lower()
+        if raw_h in ("ok", "partial", "down"):
+            out["health"] = raw_h
+        elif not out["ready"] and out["on"]:
+            out["health"] = "down"
+        else:
+            out["health"] = "ok"
         lvl = t.get("level") or 0
         try:
             lvl = int(lvl)
@@ -372,7 +379,8 @@ def parse_status(data):
         out["toggle_detail"] = str(t.get("detail") or "").strip()
         out["name"] = parsed["name"]
         out["rules"] = parsed["rules"]
-        out["model"] = parsed["model"]
+        out["model"] = str(t.get("model") or "").strip() or parsed["model"]
+        out["spec"] = str(t.get("spec") or "").strip()
         out["slots"] = parsed["slots"]
     out["agents"] = parse_rows(data)
     usage = data.get("usage") or []
@@ -436,7 +444,12 @@ def _pill_bar(p, width):
     agents = p["agents"] if p else []
     active = [a for a in agents if a["color"] in ("red", "yellow", "subagent", "green")]
     if p and p.get("has_toggle"):
-        if p["on"]:
+        h = p.get("health", "ok")
+        if p["on"] and h == "down":
+            badge = f"{BRIGHT_RED}{BOLD}│ ●{p['toggle_label']}:DOWN{RESET}"
+        elif p["on"] and h == "partial":
+            badge = f"{BRIGHT_RED}{BOLD}│ ●{p['toggle_label']}:PARTIAL{RESET}"
+        elif p["on"]:
             val = f"{p['level']}%" if p.get("has_level") else "ON"
             badge = f"│ {p['toggle_label']}:{val}"
         else:
@@ -492,22 +505,34 @@ def render_screen(data, width, height, err=None, toast=None, plain=False, stats_
     else:
         if p.get("has_toggle"):
             lbl = p["toggle_label"]
+            h = p.get("health", "ok")
+            ms = " · ".join(x for x in (p.get("model"), p.get("spec")) if x)
             if not p.get("has_level"):
-                lines.append(f"{lbl}: {'ON' if p['on'] else 'OFF'}")
-                lines.append("")
+                if p["on"] and h in ("down", "partial"):
+                    tag = "LOCAL AI DOWN" if h == "down" else "LOCAL AI PARTIAL"
+                    lines.append(f"{BRIGHT_RED}{BOLD}● {lbl}: {tag}{RESET}")
+                    lines.append(f"{BRIGHT_RED}{p.get('toggle_detail') or tag}{RESET}")
+                else:
+                    lines.append(f"{lbl}: {'ON' if p['on'] else 'OFF'}" + (f"  {ms}" if ms else ""))
+                    lines.append(p.get("toggle_detail") or "")
             elif p["on"]:
                 filled = max(0, min(10, round(p["level"] / 10)))
                 bar = "█" * filled + "░" * (10 - filled)
                 slots = f" {p['slots']}" if p.get("slots") else ""
-                name_part = f" {p['name']}" if p.get("name") else ""
-                lines.append(f"{lbl}: {p['level']}%{name_part}  [{bar}]{slots}")
-                meta = " │ ".join(x for x in (p.get("rules"), p.get("model")) if x)
-                if not meta and p.get("toggle_detail"):
-                    meta = p["toggle_detail"]
-                lines.append(meta)
+                if h in ("down", "partial"):
+                    tag = "AI DOWN!" if h == "down" else "AI PARTIAL!"
+                    lines.append(f"{BRIGHT_RED}{BOLD}● {lbl}: {p['level']}% {tag}{RESET}")
+                    lines.append(f"{BRIGHT_RED}{p.get('toggle_detail') or tag}{RESET}")
+                else:
+                    name_part = f" {p['name']}" if p.get("name") else ""
+                    lines.append(f"{lbl}: {p['level']}%{name_part}  [{bar}]{slots}")
+                    meta = " │ ".join(x for x in (ms or p.get("model"), p.get("rules")) if x)
+                    if not meta and p.get("toggle_detail"):
+                        meta = p["toggle_detail"]
+                    lines.append(meta)
             else:
-                lines.append(f"{lbl}: OFF  [░░░░░░░░░░]")
-                off_note = "Cloud direct (OFF)" if p.get("toggle_id") == "ds41" else (p.get("toggle_detail") or "OFF")
+                lines.append(f"{lbl}: OFF  [░░░░░░░░░░]" + (f"  {BRIGHT_RED}(AI {h.upper()}){RESET}" if h in ("down", "partial") else ""))
+                off_note = ms or ("Cloud direct (OFF)" if p.get("toggle_id") == "ds41" else (p.get("toggle_detail") or "OFF"))
                 lines.append(off_note)
         else:
             lines.append("")
@@ -619,10 +644,16 @@ def render_bar(data, plain=False):
         dots.append(f"#[default]+{extra}")
     dot_s = "".join(dots) or "#[fg=green]●"
     if p.get("has_toggle"):
-        if p["on"]:
+        h = p.get("health", "ok")
+        if p["on"] and h == "down":
+            tog = f"{p['toggle_label']}:#[fg=red,bold,blink]AI-DOWN#[default]"
+        elif p["on"] and h == "partial":
+            tog = f"{p['toggle_label']}:#[fg=red,bold,blink]PARTIAL#[default]"
+        elif p["on"]:
             val = f"{p['level']}%" if p.get("has_level") else "ON"
+            mtag = f" {p['model']}" if p.get("model") else ""
             slots = f" {p['slots']}" if p.get("slots") else ""
-            tog = f"{p['toggle_label']}:#[fg=cyan]{val}#[default]{slots}"
+            tog = f"{p['toggle_label']}:#[fg=cyan]{val}#[default]{mtag}{slots}"
         else:
             tog = f"{p['toggle_label']}:#[fg=red]OFF#[default]"
         s = f"{dot_s}#[default] {tog}"
