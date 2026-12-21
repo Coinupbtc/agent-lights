@@ -25,7 +25,7 @@ alone is **C**; Claude, Codex and Cursor together are **CL**, **CX** and **CU**.
 | 🟢 green | finished, your turn (also after you press Esc) |
 | 🟢 with a 🟡 yellow center | main session is ready, but one or more subagents are still working (automatic for Antigravity subagents and Claude Code `SubagentStart`/`SubagentStop`) |
 | 🟡 yellow | working |
-| 🔴 red, blinking | needs you: a permission prompt or a question, or the last turn errored |
+| 🔴 red, blinking | needs you: a permission prompt or a question, a macOS system "Allow" / approval popup blocking a running agent, or the last turn errored |
 | ◯ grey ring | no session of that agent |
 | ◯ hollow colored ring | still running in tmux, but no window shows it (the tab closed or ssh dropped) |
 | red pill edge | can't reach the agent machine |
@@ -178,7 +178,7 @@ Add `tags` to pick your own (one to three characters):
 }
 ```
 
-The server rereads it on its own; the pill updates within a couple of seconds. Add `"hide_idle": true` if you want to hide grey rings for agents with no open sessions.
+The server rereads it on its own; the pill updates within a couple of seconds. Add `"hide_idle": true` if you want to hide grey rings for agents with no open sessions. On macOS, on-screen system permission/approval popups (`UserNotificationCenter`, `CoreServicesUIAgent`, `SecurityAgent`, `LocalAuthenticationUIAgent`, `CoreAuthUI`, `universalAccessAuthWarn`, `AuthorizationHost`) automatically blink running sessions red (`OS POPUP`) with zero extra permissions; set `"detect_os_popups": false` to disable.
 
 ### Optional: 1-click toggle chips (e.g. Cloud Orch)
 

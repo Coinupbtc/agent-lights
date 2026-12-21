@@ -77,6 +77,66 @@ jobs:
                "ready": False, "health": "down", "model": "Qwen-7B", "spec": "Q4 32K", "level": 60, "step": 10}
           ]}, 40, 12, plain=True)
           assert "DOWN" in scr and all(len(ln) <= 40 for ln in scr.splitlines())
+
+          # 5. macOS system permission/approval popup detection (direct + PID fallback + false-positive filters)
+          orig_lin, orig_mac, orig_wins, orig_run = pc.IS_LINUX, pc.IS_MACOS, pc._macos_onscreen_windows, pc._run
+          try:
+              pc.IS_LINUX, pc.IS_MACOS = False, True
+              # Normal NotificationCenter banner and tiny helper windows must NOT trigger
+              pc._macos_onscreen_windows = lambda: [
+                  {"owner": "NotificationCenter", "pid": 101, "layer": 25, "onscreen": True, "alpha": 1.0, "width": 360.0, "height": 90.0},
+                  {"owner": "UserNotificationCenter", "pid": 102, "layer": 8, "onscreen": True, "alpha": 1.0, "width": 20.0, "height": 20.0},
+                  {"owner": "CoreServicesUIAgent", "pid": 103, "layer": 8, "onscreen": True, "alpha": 0.0, "width": 400.0, "height": 180.0},
+              ]
+              pc._run = lambda cmd, timeout=1.5: "  101 NotificationCenter\n"
+              assert pc.macos_system_prompt() == ""
+
+              # Direct owner match
+              pc._macos_onscreen_windows = lambda: [
+                  {"owner": "UserNotificationCenter", "pid": 201, "layer": 8, "onscreen": True, "alpha": 1.0, "width": 420.0, "height": 210.0},
+              ]
+              assert pc.macos_system_prompt() == "UserNotificationCenter"
+
+              # Redacted kCGWindowOwnerName (no Screen Recording) -> PID fallback catches SecurityAgent
+              pc._macos_onscreen_windows = lambda: [
+                  {"owner": "", "pid": 301, "layer": 1000, "onscreen": True, "alpha": 1.0, "width": 440.0, "height": 220.0},
+              ]
+              pc._run = lambda cmd, timeout=1.5: "  301 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent\n"
+              assert pc.macos_system_prompt() == "SecurityAgent"
+
+              # End-to-end status_server: working session (even >30m old!) blinks red as OS POPUP; done stays green; opt-out works
+              with tempfile.TemporaryDirectory() as td:
+                  orig_sd, orig_st, orig_sp = status_server.STATE_DIR, status_server._cache["os_prompt_t"], status_server._cache["os_prompt"]
+                  try:
+                      status_server.STATE_DIR = td
+                      now = time.time()
+                      my_pid = os.getpid()
+                      with open(os.path.join(td, "claude-work1.json"), "w") as f:
+                          json.dump({"agent": "claude", "state": "working", "where": "app", "ts": now - 3600, "first_ts": now - 3600, "pid": my_pid, "term": True}, f)
+                      with open(os.path.join(td, "claude-done1.json"), "w") as f:
+                          json.dump({"agent": "claude", "state": "done", "where": "app", "ts": now - 10, "first_ts": now - 10, "term": True}, f)
+                      orig_alive = status_server._alive
+                      status_server._alive = lambda rec: True
+                      try:
+                          status_server._cache["os_prompt_t"] = 0.0
+                          s_list = status_server._load_sessions(now, {"detect_os_popups": True})
+                          by_id = {s["id"]: s for s in s_list}
+                          assert by_id["claude-work1"]["state"] == "os_prompt", by_id["claude-work1"]
+                          assert by_id["claude-work1"]["os_prompt"] == "SecurityAgent"
+                          assert status_server.COLOR[by_id["claude-work1"]["state"]] == "red"
+                          assert by_id["claude-done1"]["state"] == "done"
+
+                          # Opt-out disables detection immediately (even with warm cache) and falls back to stale (>30m)
+                          s_off = {s["id"]: s for s in status_server._load_sessions(now, {"detect_os_popups": False})}
+                          assert s_off["claude-work1"]["state"] == "stale", s_off["claude-work1"]
+                      finally:
+                          status_server._alive = orig_alive
+                  finally:
+                      status_server.STATE_DIR = orig_sd
+                      status_server._cache["os_prompt_t"] = orig_st
+                      status_server._cache["os_prompt"] = orig_sp
+          finally:
+              pc.IS_LINUX, pc.IS_MACOS, pc._macos_onscreen_windows, pc._run = orig_lin, orig_mac, orig_wins, orig_run
           print("RUNTIME_SMOKE_OK")
           PY
       - name: Syntax-check shell scripts

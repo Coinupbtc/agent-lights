@@ -13,6 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 IS_LINUX = sys.platform.startswith('linux')
@@ -458,3 +459,358 @@ def list_procs_snapshot(comm_filter: str | None = None, uid_filter: int | None =
             })
         return out
     return out
+
+
+# ---------------------------------------------------------------------------
+# macOS system permission / approval popup detection
+# ---------------------------------------------------------------------------
+# Uses CoreGraphics/CoreFoundation via ctypes only. Never calls osascript,
+# never reads kCGWindowName, and never calls CGRequestScreenCaptureAccess,
+# so this module never triggers a TCC prompt itself.
+
+MACOS_PROMPT_PROCS = {
+    'usernotificationcenter': 'UserNotificationCenter',
+    'coreservicesuiagent': 'CoreServicesUIAgent',
+    'securityagent': 'SecurityAgent',
+    'localauthenticationuiagent': 'LocalAuthenticationUIAgent',
+    'coreauthui': 'CoreAuthUI',
+    'universalaccessauthwarn': 'universalAccessAuthWarn',
+    'authorizationhost': 'AuthorizationHost',
+}
+
+_MACOS_CG_MIN_W = 120.0
+_MACOS_CG_MIN_H = 60.0
+_MACOS_CG_RETRY_S = 60.0
+_MACOS_CG_LOCK = threading.Lock()
+_MACOS_CG_CACHE = None      # lazily populated dict
+_MACOS_CG_FAIL_TS = 0.0     # monotonic timestamp of last load failure
+
+
+def _macos_cg_handles():
+    """Lazily load CoreGraphics/CoreFoundation handles and cached CF keys.
+
+    Thread-safe. Retries after _MACOS_CG_RETRY_S on transient load failure.
+    Returns a dict of handles/keys, or None if loading failed.
+    """
+    global _MACOS_CG_CACHE, _MACOS_CG_FAIL_TS
+    if _MACOS_CG_CACHE is not None:
+        return _MACOS_CG_CACHE
+    now = time.monotonic()
+    if _MACOS_CG_FAIL_TS and (now - _MACOS_CG_FAIL_TS) < _MACOS_CG_RETRY_S:
+        return None
+    with _MACOS_CG_LOCK:
+        if _MACOS_CG_CACHE is not None:
+            return _MACOS_CG_CACHE
+        now = time.monotonic()
+        if _MACOS_CG_FAIL_TS and (now - _MACOS_CG_FAIL_TS) < _MACOS_CG_RETRY_S:
+            return None
+        cf = None
+        keys = {}
+        try:
+            import ctypes
+            from ctypes import (
+                c_bool, c_char_p, c_long, c_uint32, c_ulong, c_void_p,
+            )
+
+            cg = ctypes.CDLL(
+                '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics'
+            )
+            cf = ctypes.CDLL(
+                '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+            )
+
+            cf.CFArrayGetCount.argtypes = [c_void_p]
+            cf.CFArrayGetCount.restype = c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, c_long]
+            cf.CFArrayGetValueAtIndex.restype = c_void_p
+            cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
+            cf.CFDictionaryGetValue.restype = c_void_p
+            cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+            cf.CFStringCreateWithCString.restype = c_void_p
+            cf.CFStringGetCString.argtypes = [c_void_p, c_char_p, c_long, c_uint32]
+            cf.CFStringGetCString.restype = c_bool
+            cf.CFNumberGetValue.argtypes = [c_void_p, c_long, c_void_p]
+            cf.CFNumberGetValue.restype = c_bool
+            cf.CFBooleanGetValue.argtypes = [c_void_p]
+            cf.CFBooleanGetValue.restype = c_bool
+            cf.CFGetTypeID.argtypes = [c_void_p]
+            cf.CFGetTypeID.restype = c_ulong
+            cf.CFArrayGetTypeID.argtypes = []
+            cf.CFArrayGetTypeID.restype = c_ulong
+            cf.CFStringGetTypeID.argtypes = []
+            cf.CFStringGetTypeID.restype = c_ulong
+            cf.CFNumberGetTypeID.argtypes = []
+            cf.CFNumberGetTypeID.restype = c_ulong
+            cf.CFBooleanGetTypeID.argtypes = []
+            cf.CFBooleanGetTypeID.restype = c_ulong
+            cf.CFDictionaryGetTypeID.argtypes = []
+            cf.CFDictionaryGetTypeID.restype = c_ulong
+            cf.CFRelease.argtypes = [c_void_p]
+            cf.CFRelease.restype = None
+
+            cg.CGWindowListCopyWindowInfo.argtypes = [c_uint32, c_uint32]
+            cg.CGWindowListCopyWindowInfo.restype = c_void_p
+
+            kCFStringEncodingUTF8 = 0x08000100
+
+            def _mkkey(name):
+                return cf.CFStringCreateWithCString(
+                    None, name.encode('ascii'), kCFStringEncodingUTF8
+                )
+
+            keys = {
+                'kCGWindowOwnerName': _mkkey('kCGWindowOwnerName'),
+                'kCGWindowOwnerPID': _mkkey('kCGWindowOwnerPID'),
+                'kCGWindowLayer': _mkkey('kCGWindowLayer'),
+                'kCGWindowIsOnscreen': _mkkey('kCGWindowIsOnscreen'),
+                'kCGWindowAlpha': _mkkey('kCGWindowAlpha'),
+                'kCGWindowBounds': _mkkey('kCGWindowBounds'),
+                'Width': _mkkey('Width'),
+                'Height': _mkkey('Height'),
+            }
+            if not all(keys.values()):
+                raise RuntimeError('CFString key creation failed')
+
+            handles = {
+                'cf': cf,
+                'cg': cg,
+                'keys': keys,
+                'arr_tid': cf.CFArrayGetTypeID(),
+                'str_tid': cf.CFStringGetTypeID(),
+                'num_tid': cf.CFNumberGetTypeID(),
+                'bool_tid': cf.CFBooleanGetTypeID(),
+                'dict_tid': cf.CFDictionaryGetTypeID(),
+                'utf8': kCFStringEncodingUTF8,
+            }
+            _MACOS_CG_CACHE = handles
+            return handles
+        except Exception:
+            if cf is not None:
+                for kref in keys.values():
+                    if kref:
+                        try:
+                            cf.CFRelease(kref)
+                        except Exception:
+                            pass
+            _MACOS_CG_FAIL_TS = time.monotonic()
+            return None
+
+
+def _macos_onscreen_windows() -> list:
+    """Return on-screen window metadata dicts (no kCGWindowName access)."""
+    if not IS_MACOS:
+        return []
+    h = _macos_cg_handles()
+    if h is None:
+        return []
+    try:
+        import ctypes
+        from ctypes import c_char_p, c_double, c_int64, c_long, c_void_p
+
+        cf = h['cf']
+        cg = h['cg']
+        keys = h['keys']
+        arr_tid = h['arr_tid']
+        str_tid = h['str_tid']
+        num_tid = h['num_tid']
+        bool_tid = h['bool_tid']
+        dict_tid = h['dict_tid']
+        utf8 = h['utf8']
+
+        kCFNumberSInt64Type = 4
+        kCFNumberFloat64Type = 6
+
+        # kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
+        arr = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
+        if not arr:
+            return []
+        out = []
+        try:
+            if cf.CFGetTypeID(arr) != arr_tid:
+                return []
+            count = cf.CFArrayGetCount(arr)
+            for i in range(count):
+                win = cf.CFArrayGetValueAtIndex(arr, i)
+                if not win:
+                    continue
+                if cf.CFGetTypeID(win) != dict_tid:
+                    continue
+
+                owner = ''
+                pid = 0
+                layer = 0
+                onscreen = True
+                alpha = 1.0
+                width = 0.0
+                height = 0.0
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowOwnerName'])
+                if val and cf.CFGetTypeID(val) == str_tid:
+                    buf = ctypes.create_string_buffer(256)
+                    if cf.CFStringGetCString(val, buf, 256, utf8):
+                        owner = buf.value.decode('utf-8', 'replace')
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowOwnerPID'])
+                if val and cf.CFGetTypeID(val) == num_tid:
+                    n = c_int64(0)
+                    if cf.CFNumberGetValue(val, kCFNumberSInt64Type,
+                                           ctypes.byref(n)):
+                        pid = int(n.value)
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowLayer'])
+                if val and cf.CFGetTypeID(val) == num_tid:
+                    n = c_int64(0)
+                    if cf.CFNumberGetValue(val, kCFNumberSInt64Type,
+                                           ctypes.byref(n)):
+                        layer = int(n.value)
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowIsOnscreen'])
+                if val:
+                    tid = cf.CFGetTypeID(val)
+                    if tid == bool_tid:
+                        onscreen = bool(cf.CFBooleanGetValue(val))
+                    elif tid == num_tid:
+                        n = c_int64(0)
+                        if cf.CFNumberGetValue(val, kCFNumberSInt64Type,
+                                               ctypes.byref(n)):
+                            onscreen = bool(n.value)
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowAlpha'])
+                if val and cf.CFGetTypeID(val) == num_tid:
+                    d = c_double(0.0)
+                    if cf.CFNumberGetValue(val, kCFNumberFloat64Type,
+                                           ctypes.byref(d)):
+                        alpha = float(d.value)
+
+                val = cf.CFDictionaryGetValue(win, keys['kCGWindowBounds'])
+                if val and cf.CFGetTypeID(val) == dict_tid:
+                    wv = cf.CFDictionaryGetValue(val, keys['Width'])
+                    if wv and cf.CFGetTypeID(wv) == num_tid:
+                        d = c_double(0.0)
+                        if cf.CFNumberGetValue(wv, kCFNumberFloat64Type,
+                                               ctypes.byref(d)):
+                            width = float(d.value)
+                    hv = cf.CFDictionaryGetValue(val, keys['Height'])
+                    if hv and cf.CFGetTypeID(hv) == num_tid:
+                        d = c_double(0.0)
+                        if cf.CFNumberGetValue(hv, kCFNumberFloat64Type,
+                                               ctypes.byref(d)):
+                            height = float(d.value)
+
+                out.append({
+                    'owner': owner,
+                    'pid': pid,
+                    'layer': layer,
+                    'onscreen': onscreen,
+                    'alpha': alpha,
+                    'width': width,
+                    'height': height,
+                })
+        finally:
+            cf.CFRelease(arr)
+        return out
+    except Exception:
+        return []
+
+
+def _macos_pid_comms(pids: list) -> dict:
+    """Map pid -> basename(comm) for the given pids via chunked ps calls."""
+    uniq = []
+    seen = set()
+    for p in pids:
+        try:
+            ip = int(p)
+        except (TypeError, ValueError):
+            continue
+        if ip > 0 and ip not in seen:
+            seen.add(ip)
+            uniq.append(ip)
+            if len(uniq) >= 256:
+                break
+    if not uniq:
+        return {}
+    res = {}
+    for start in range(0, len(uniq), 64):
+        chunk = uniq[start:start + 64]
+        out = _run(
+            ['ps', '-o', 'pid=,comm=', '-p', ','.join(str(p) for p in chunk)],
+            timeout=1.0,
+        )
+        if not out:
+            continue
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            comm = os.path.basename(parts[1].strip())
+            if comm:
+                res[pid] = comm
+    return res
+
+
+def macos_system_prompt() -> str:
+    """Return a friendly name if a macOS system permission/approval popup is on screen, else ''."""
+    if not IS_MACOS:
+        return ''
+    wins = _macos_onscreen_windows()
+    if not wins:
+        return ''
+
+    qualifying = []
+    for w in wins:
+        try:
+            if not w.get('onscreen', True):
+                continue
+            if float(w.get('alpha', 1.0)) <= 0.0:
+                continue
+            if int(w.get('layer', 0)) < 0:
+                continue
+            if float(w.get('width', 0.0)) < _MACOS_CG_MIN_W:
+                continue
+            if float(w.get('height', 0.0)) < _MACOS_CG_MIN_H:
+                continue
+        except (TypeError, ValueError):
+            continue
+        qualifying.append(w)
+
+    if not qualifying:
+        return ''
+
+    # Pass 1: owner name directly available (strip spaces for variants like "Security Agent").
+    for w in qualifying:
+        owner = str(w.get('owner', '') or '').strip()
+        if not owner:
+            continue
+        key = os.path.basename(owner).replace(' ', '').strip().lower()
+        if key in MACOS_PROMPT_PROCS:
+            return MACOS_PROMPT_PROCS[key]
+
+    # Pass 2: resolve by PID via a single ps call (handles redacted kCGWindowOwnerName without
+    # Screen Recording permission, plus localized macOS owner names).
+    pids = []
+    for w in qualifying:
+        try:
+            pid = int(w.get('pid', 0) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid > 0:
+            pids.append(pid)
+
+    if pids:
+        comms = _macos_pid_comms(pids)
+        for pid in pids:
+            comm = comms.get(pid, '')
+            if not comm:
+                continue
+            key = os.path.basename(comm).replace(' ', '').strip().lower()
+            if key in MACOS_PROMPT_PROCS:
+                return MACOS_PROMPT_PROCS[key]
+
+    return ''

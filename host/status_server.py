@@ -85,10 +85,10 @@ WORKING_STALE_S = 30 * 60   # "working" with no event for 30 min -> show green, 
 SUBAGENT_STALE_S = WORKING_STALE_S   # safety sweep if a subagent crashed without firing Stop
 DROP_S = {"done": 24 * 3600, "working": 24 * 3600, "needs_you": 24 * 3600, "error": 24 * 3600, "ended": 60}
 COLOR = {"working": "yellow", "stale": "green", "done": "green", "interrupted": "green",
-         "needs_you": "red", "error": "red", "subagent": "subagent"}
+         "needs_you": "red", "os_prompt": "red", "error": "red", "subagent": "subagent"}
 RANK = {"red": 4, "yellow": 3, "subagent": 2, "green": 1, "off": 0}
-WORDS = {"working": "working", "done": "done", "needs_you": "NEEDS YOU", "error": "ERROR", "stale": "quiet",
-         "interrupted": "interrupted", "subagent": "subagent working"}
+WORDS = {"working": "working", "done": "done", "needs_you": "NEEDS YOU", "os_prompt": "OS POPUP",
+         "error": "ERROR", "stale": "quiet", "interrupted": "interrupted", "subagent": "subagent working"}
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 TMUX_TARGET_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")   # the pill only attaches to names like this
 PLACEHOLDER_RE = re.compile(r"^[a-z0-9_.]+-p\d+\.json$")
@@ -98,7 +98,9 @@ ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                  "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
 CLK_TCK = _pc.clk_tck()
 MY_UID = _pc.my_uid()
-_cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0}
+_cache = {"tmux_t": 0.0, "tmux": {}, "tx": {}, "cfg_key": None, "cfg": {}, "recs": {}, "agy_t": 0.0,
+          "os_prompt_t": 0.0, "os_prompt": ""}
+_os_prompt_lock = threading.Lock()
 _toggle_lock = threading.Lock()
 _toggle_refresh_lock = threading.Lock()
 _toggle_action_lock = threading.Lock()
@@ -558,7 +560,23 @@ def _load_subagents(now: float) -> tuple[dict, dict]:
     return by_sid, by_pid
 
 
-def _load_sessions(now: float) -> list:
+def _active_os_prompt(now: float, cfg: dict) -> str:
+    """Detect an on-screen macOS system permission/approval popup (cached 2s, thread-safe, zero TCC prompts)."""
+    if not cfg.get("detect_os_popups", True):
+        return ""
+    with _os_prompt_lock:
+        if now - _cache["os_prompt_t"] >= 2.0:
+            try:
+                _cache["os_prompt"] = _pc.macos_system_prompt()
+            except Exception:
+                _cache["os_prompt"] = ""
+            _cache["os_prompt_t"] = now
+        return _cache["os_prompt"]
+
+
+def _load_sessions(now: float, cfg: dict | None = None) -> list:
+    if cfg is None:
+        cfg = _config()
     for attempt in range(2):
         sessions = []
         tracked_procs = set()
@@ -600,8 +618,6 @@ def _load_sessions(now: float) -> list:
                     else str(rec.get("transcript") or "")
                 if tx and _interrupted(agent, tx):
                     st = "interrupted"
-            if st == "working" and age > WORKING_STALE_S:
-                st = "stale"
             tab = _tab(rec)
             sessions.append({"id": sid, "agent": agent, "state": st, "where": str(rec.get("where", "")),
                              "age_s": int(age), "first": float(rec.get("first_ts", rec.get("ts", 0))),
@@ -626,8 +642,26 @@ def _load_sessions(now: float) -> list:
         if n_sub == 0 and s["_proc"][1]:
             n_sub = sub_by_pid.get((s["agent"], int(s["_proc"][1]), str(s["_proc"][2] or "")), 0)
         s["subagents"] = n_sub
-        if n_sub > 0 and COLOR.get(s["state"], "green") == "green":
-            s["state"] = "subagent"
+    # Check for an on-screen macOS permission/approval popup BEFORE applying WORKING_STALE_S so a
+    # blocked agent (or active subagent) keeps blinking red even after 30 min instead of flipping green.
+    has_active = any(
+        s["state"] == "working" or (s["subagents"] > 0 and COLOR.get(s["state"], "green") == "green")
+        for s in sessions
+    )
+    os_prompt = _active_os_prompt(now, cfg) if has_active else ""
+    for s in sessions:
+        if s["state"] == "working":
+            if os_prompt:
+                s["state"] = "os_prompt"
+                s["os_prompt"] = os_prompt
+            elif s["age_s"] > WORKING_STALE_S:
+                s["state"] = "stale"
+        if s["subagents"] > 0 and COLOR.get(s["state"], "green") == "green":
+            if os_prompt:
+                s["state"] = "os_prompt"
+                s["os_prompt"] = os_prompt
+            else:
+                s["state"] = "subagent"
     for s in sessions:
         del s["_proc"], s["_ts"]
     sessions.sort(key=lambda s: s["first"])
@@ -1147,9 +1181,9 @@ def run_toggle(tid: str, action: str = "toggle") -> tuple:
 
 def snapshot() -> dict:
     now = time.time()
-    sessions = _load_sessions(now)
-    closed_recs = _closed(now, {s["id"] for s in sessions})
     cfg = _config()
+    sessions = _load_sessions(now, cfg)
+    closed_recs = _closed(now, {s["id"] for s in sessions})
     agents = _agents(cfg, sessions, closed_recs)
     tags = _tags(agents, cfg)
     shown = [a for a in agents if a in (cfg.get("agents") or ["claude"]) or any(s["agent"] == a for s in sessions)]
@@ -1170,6 +1204,8 @@ def snapshot() -> dict:
             color = COLOR.get(s["state"], "green")
             s["label"] = f"{letter}{i}"
             state_word = WORDS.get(s["state"], s["state"])
+            if s["state"] == "os_prompt" and s.get("os_prompt"):
+                state_word = f"OS POPUP ({s['os_prompt']})"
             if s.get("subagents", 0) > 0:
                 n = s["subagents"]
                 noun = "subagent" if n == 1 else "subagents"
