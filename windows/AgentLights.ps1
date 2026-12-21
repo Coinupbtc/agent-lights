@@ -31,7 +31,7 @@ if (Test-Path $cfgFile) {
     } catch { }
 }
 if (-not $OpenCmd) { $OpenCmd = "~/.local/bin/agent-lights-open" }
-$PillVersion = "2026.12.20b"
+$PillVersion = "2026.12.20c"
 # what the pill did and why it stopped, if it ever does: %APPDATA%\AgentLights\pill.log
 $logFile = Join-Path $env:APPDATA "AgentLights\pill.log"
 function Write-PillLog([string]$line) {
@@ -518,6 +518,11 @@ public class AgentLightsPill : Form {
     public int OverallAlpha { get { return overallAlpha; } }
 
     Point downAt; Point formAt; bool dragging; bool mouseDown;
+    const double ToggleHoldSec = 0.75; // click-and-hold to toggle ON/OFF (prevents accidental taps)
+    string holdToggleId = "";
+    ToggleRow holdToggleRow = null;
+    double holdStartSec = 0.0;
+    bool holdFired = false;
     bool mouseInside = false;
     double zenFactor = 1.0;
     bool prevColorsReady = false;
@@ -1405,6 +1410,7 @@ public class AgentLightsPill : Form {
             if (raveMode && (r.Color == "yellow" || r.Color == "green" || r.Color == "subagent")) return true;
         }
         if (HasToggleAlert()) return true;
+        if (holdToggleId.Length > 0 && mouseDown && !dragging) return true;
         if (raveMode) {
             foreach (UsageRow u in CurrentUsage()) {
                 if ((u.FivePct >= 0 && u.FivePct <= 15) || (u.WeekPct >= 0 && u.WeekPct <= 15)) return true;
@@ -1741,8 +1747,8 @@ public class AgentLightsPill : Form {
                         string det = tg.Detail ?? "";
                         if (det.Length > 0) lines.Add(new HudLine(Color.Empty, det, -1));
                         footer = hasLvl
-                            ? ("Click: on/off  |  Wheel: +/-" + tg.Step + "%  |  Right-click: presets")
-                            : ("Left-click: turn " + (tg.On ? "OFF" : "ON") + "  |  Right-click: menu");
+                            ? ("Hold 0.8s: on/off  |  Wheel: +/-" + tg.Step + "%  |  Right-click: presets")
+                            : ("Hold 0.8s: turn " + (tg.On ? "OFF" : "ON") + "  |  Right-click: menu");
                         break;
                     }
                 }
@@ -1857,6 +1863,17 @@ public class AgentLightsPill : Form {
         }
         DotRow[] cur = Current();
         double nowSec = animClock.Elapsed.TotalSeconds;
+        // Click-and-hold toggle guard: fire only after continuous 0.75s hold inside the chip
+        if (holdToggleId.Length > 0) {
+            bool btnDown = (Control.MouseButtons & MouseButtons.Left) != 0;
+            if (!mouseDown || dragging || !btnDown || !reachable) {
+                holdToggleId = ""; holdToggleRow = null; dirty = true;
+            } else if ((nowSec - holdStartSec) >= ToggleHoldSec) {
+                ToggleRow fireRow = holdToggleRow;
+                holdToggleId = ""; holdToggleRow = null; holdFired = true; dirty = true;
+                if (fireRow != null) TriggerToggle(fireRow, "toggle");
+            }
+        }
         int seq = Interlocked.CompareExchange(ref pollSeq, 0, 0);
         bool dataChanged = (seq != renderedSeq);
         if (dataChanged || !prevColorsReady) TrackTransitions(cur, nowSec);
@@ -1889,8 +1906,8 @@ public class AgentLightsPill : Form {
         if (animating) animTick = (animTick + 1) % 3600;
         // adaptive frame rate: fast for flashing red / orbiting yellow / done burst / zen fade, calm for green-only aurora, slow when static
         int wantMs = 200;
-        if (zenMoving || hasBurst) {
-            wantMs = 65;
+        if (zenMoving || hasBurst || holdToggleId.Length > 0) {
+            wantMs = 50;
         } else if (reachable) {
             bool hasFast = hasRedNow, hasCalm = false;
             if (!hasFast && cur != null) {
@@ -1995,6 +2012,27 @@ public class AgentLightsPill : Form {
         using (SolidBrush fb = new SolidBrush(chipFill))
         using (Pen bp = new Pen(chipBorder, hovered ? 1.4f : (alertSt > 0 ? 1.5f : 1.1f))) {
             DrawRoundedRect(g, bp, fb, x, chipY, w, chipH, radius);
+        }
+
+        // Click-and-hold charge bar sweep inside chip
+        if (holdToggleId == tg.Id && mouseDown && !dragging) {
+            float holdProg = (float)Clamp01((animClock.Elapsed.TotalSeconds - holdStartSec) / ToggleHoldSec);
+            if (holdProg > 0.01f) {
+                Color sweepCol = tg.On
+                    ? Color.FromArgb(145, 255, 62, 92)
+                    : Color.FromArgb(145, 28, 240, 185);
+                using (GraphicsPath cgp = Pill(new Rectangle(x, chipY, w, chipH))) {
+                    GraphicsState hgs = g.Save();
+                    g.SetClip(cgp);
+                    using (SolidBrush hsb = new SolidBrush(sweepCol)) {
+                        g.FillRectangle(hsb, x, chipY, w * holdProg, chipH);
+                    }
+                    g.Restore(hgs);
+                    using (Pen hbp = new Pen(Color.FromArgb(235, 255, 255, 255), 1.4f)) {
+                        g.DrawPath(hbp, cgp);
+                    }
+                }
+            }
         }
 
         bool hasLevel = (tg.Step > 0 && tg.Level >= 0);
@@ -2772,6 +2810,17 @@ public class AgentLightsPill : Form {
         }
         if (e.Button != MouseButtons.Left) return;
         mouseDown = true; dragging = false; downAt = Cursor.Position; formAt = Location;
+        holdToggleId = ""; holdToggleRow = null; holdFired = false;
+        if (reachable) {
+            ToggleHit th = ToggleHitAt(e.Location);
+            if (th != null && !IsToggling(th.Row.Id)) {
+                holdToggleId = th.Row.Id;
+                holdToggleRow = th.Row;
+                holdStartSec = animClock.Elapsed.TotalSeconds;
+                dirty = true;
+                UpdateVisuals(false);
+            }
+        }
     }
     protected override void OnMouseMove(MouseEventArgs e) {
         if (!mouseInside) { mouseInside = true; dirty = true; }
@@ -2779,6 +2828,7 @@ public class AgentLightsPill : Form {
             Point c = Cursor.Position;
             if (!dragging && (Math.Abs(c.X - downAt.X) > 4 || Math.Abs(c.Y - downAt.Y) > 4)) {
                 dragging = true;
+                if (holdToggleId.Length > 0) { holdToggleId = ""; holdToggleRow = null; dirty = true; }
                 HideHud();
             }
             if (dragging) Location = new Point(formAt.X + c.X - downAt.X, formAt.Y + c.Y - downAt.Y);
@@ -2815,12 +2865,16 @@ public class AgentLightsPill : Form {
     protected override void OnMouseUp(MouseEventArgs e) {
         if (e.Button != MouseButtons.Left || !mouseDown) return;
         mouseDown = false;
+        bool wasHold = (holdToggleId.Length > 0 || holdFired);
+        holdToggleId = ""; holdToggleRow = null; holdFired = false;
         if (dragging) {
             SavePos();
         } else {
             ToggleHit th = ToggleHitAt(e.Location);
-            if (reachable && th != null) {
-                TriggerToggle(th.Row, "toggle");
+            if (wasHold || (reachable && th != null)) {
+                // Short tap on a toggle chip is ignored on purpose (requires 0.75s hold to prevent accidental flips)
+                dirty = true;
+                UpdateVisuals(false);
                 return;
             }
             if ((Control.ModifierKeys & Keys.Shift) != 0) {
